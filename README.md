@@ -168,6 +168,12 @@ the HUD, hotbar and creative block strip. Captured through software GL
 (`swiftshader`) on a 2-core box, which is why the frame counter reads 17; the
 same scene is limited by the renderer, not the network or the mesher.*
 
+![the block under the crosshair, outlined](docs/outline.png)
+
+*Same client, aimed down: the block under the crosshair is outlined, the debug
+overlay names it (`looking at grass_block9 @ -4 69 3`), and the last line is the
+tab list — `online 1: Menace` — decoded from Player Info Update.*
+
 ---
 
 ## How it works (short version)
