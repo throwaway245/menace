@@ -48,7 +48,7 @@ const blocks = {
 const world = {
   minY: -64,
   height: 384,
-  chunks: new Map(),     // "cx,cz" -> {cx, cz, secs: Map(sectionIndex -> section)}
+  chunks: new Map(),     // chunkKey(cx, cz) -> {cx, cz, secs: Map(sectionIndex -> section)}
   meshQueue: [],
   queued: new Set(),
 };
@@ -622,6 +622,41 @@ void main() {
   outColor = vec4(mix(uHorizon, uZenith, t), 1.0);
 }`;
 
+
+// ---- wireframe program: the outline of the block under the crosshair
+const LINE_VERTEX = `#version 300 es
+in vec3 aPos;
+uniform mat4 uViewProj;
+uniform vec3 uOffset;
+uniform vec3 uScale;
+void main() {
+  gl_Position = uViewProj * vec4(aPos * uScale + uOffset, 1.0);
+}`;
+
+const LINE_FRAGMENT = `#version 300 es
+precision highp float;
+uniform vec4 uColor;
+out vec4 outColor;
+void main() { outColor = uColor; }`;
+
+/// The 12 edges of a unit cube, as 24 line vertices.
+const CUBE_EDGES = (() => {
+  const c = [
+    [0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1],
+    [0, 1, 0], [1, 1, 0], [1, 1, 1], [0, 1, 1],
+  ];
+  const pairs = [
+    [0, 1], [1, 2], [2, 3], [3, 0],   // bottom
+    [4, 5], [5, 6], [6, 7], [7, 4],   // top
+    [0, 4], [1, 5], [2, 6], [3, 7],   // pillars
+  ];
+  const out = [];
+  for (const [a, b] of pairs) out.push(...c[a], ...c[b]);
+  return new Float32Array(out);
+})();
+
+let lineProgram = null;
+
 let solidProgram = null;
 let alphaProgram = null;
 let skyProgram = null;
@@ -655,6 +690,33 @@ try {
     uHorizon: gl.getUniformLocation(program, 'uHorizon'),
     uZenith: gl.getUniformLocation(program, 'uZenith'),
   };
+
+  lineProgram = (() => {
+    const program = gl.createProgram();
+    gl.attachShader(program, compile(gl.VERTEX_SHADER, LINE_VERTEX));
+    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, LINE_FRAGMENT));
+    gl.bindAttribLocation(program, 0, 'aPos');
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(program) || 'line link failed');
+    }
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, CUBE_EDGES, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    return {
+      program,
+      vao,
+      uViewProj: gl.getUniformLocation(program, 'uViewProj'),
+      uOffset: gl.getUniformLocation(program, 'uOffset'),
+      uScale: gl.getUniformLocation(program, 'uScale'),
+      uColor: gl.getUniformLocation(program, 'uColor'),
+    };
+  })();
 } catch (e) {
   showError('WebGL2 is required: ' + e.message);
 }
@@ -765,6 +827,8 @@ const view = {
   eye: [0, 0, 0],
   target: [0, 0, 0],
   smoothPlayer: null,
+  /// Until when the local view wins over the server's yaw (see applyLook).
+  localUntil: 0,
   fog: [0.62, 0.75, 0.92],
   renderDistance: 6,
   fov: 70,
@@ -894,6 +958,7 @@ const player = {
   onGround: false,
   hotbar: [],
   entities: [],
+  players: [],      // tab list: name, gamemode, latency, display
   received: false,
 };
 
@@ -910,6 +975,7 @@ function onState(message) {
   player.onGround = p.on_ground;
   player.hotbar = p.hotbar;
   player.entities = message.entities || [];
+  player.players = message.players || [];
   player.received = true;
   net.lastState = message;
 
@@ -921,8 +987,11 @@ function onState(message) {
     hideOverlay();
   }
   if (document.activeElement !== chatInput) {
-    // follow the server unless the mouse is being used right now
-    if (!pointer.locked) {
+    // Follow the server, unless we are looking around ourselves right now —
+    // without pointer lock the mouse is the only thing aiming, so snapping the
+    // camera back would fight the player.
+    const recentlyAimed = performance.now() < view.localUntil;
+    if (!pointer.locked && !recentlyAimed) {
       view.yaw = player.yaw;
       view.pitch = player.pitch;
     }
@@ -933,7 +1002,55 @@ function onState(message) {
 
 // --------------------------------------------------------------------- input
 const keys = new Set();
-const pointer = { locked: false, sensitivity: 0.14 };
+const pointer = {
+  locked: false,
+  sensitivity: 0.14,
+  /// Set when pointer lock is refused (sandboxed iframes, some embedded
+  /// browsers): the mouse then looks around while a button is held down.
+  dragging: false,
+  fallback: false,
+};
+
+/// Ask for pointer lock, but never let a refusal break the client: in a
+/// sandboxed iframe `requestPointerLock()` throws or rejects, and the player
+/// should still be able to look around and dig.
+function requestLock() {
+  // ?nolock=1 is for automated tests: headless Chromium hangs the renderer on a
+  // pointer-lock request, which makes the page look frozen to the test driver.
+  if (window.__noLock) return;
+  if (document.pointerLockElement === canvas) return;
+  try {
+    const request = canvas.requestPointerLock();
+    if (request && typeof request.catch === 'function') {
+      request.catch(() => { pointer.fallback = true; showLockHint(); });
+    }
+  } catch (e) {
+    pointer.fallback = true;
+    showLockHint();
+  }
+  // Chromium silently ignores the request in some embeddings — check later.
+  setTimeout(() => {
+    if (document.pointerLockElement !== canvas) {
+      pointer.fallback = true;
+      showLockHint();
+    }
+  }, 600);
+}
+
+let lockHintShown = false;
+function showLockHint() {
+  if (lockHintShown || pointer.locked) return;
+  lockHintShown = true;
+  addChat({ text: 'pointer lock unavailable — hold a mouse button and drag to look', overlay: true, server: true });
+}
+
+function applyLook(dx, dy) {
+  view.localUntil = performance.now() + 400;
+  view.yaw -= dx * pointer.sensitivity;
+  view.pitch = clamp(view.pitch - dy * pointer.sensitivity, -89.9, 89.9);
+  view.yaw = ((view.yaw % 360) + 360) % 360;
+  updateInput();
+}
 
 function updateInput() {
   const forward = (keys.has('KeyW') ? 1 : 0) - (keys.has('KeyS') ? 1 : 0);
@@ -974,32 +1091,42 @@ window.addEventListener('keyup', (event) => {
 });
 
 canvas.addEventListener('click', () => {
-  if (!pointer.locked) canvas.requestPointerLock();
+  if (!pointer.locked) requestLock();
 });
 document.getElementById('play').addEventListener('click', () => {
-  canvas.requestPointerLock();
+  requestLock();
   hideOverlay();
 });
 
 document.addEventListener('pointerlockchange', () => {
   pointer.locked = document.pointerLockElement === canvas;
+  if (pointer.locked) pointer.fallback = false;
 });
 
 window.addEventListener('mousemove', (event) => {
-  if (!pointer.locked) return;
-  view.yaw -= event.movementX * pointer.sensitivity;
-  view.pitch = clamp(view.pitch - event.movementY * pointer.sensitivity, -89.9, 89.9);
-  view.yaw = ((view.yaw % 360) + 360) % 360;
-  updateInput();
+  if (pointer.locked || (pointer.dragging && pointer.fallback)) {
+    applyLook(event.movementX, event.movementY);
+  }
+});
+
+// Without pointer lock the left button both digs and drags the view.
+canvas.addEventListener('pointerdown', (event) => {
+  if (!pointer.locked && event.button === 0) pointer.dragging = true;
+  if (!pointer.locked) requestLock();
+});
+window.addEventListener('pointerup', () => {
+  pointer.dragging = false;
 });
 
 let mining = false;
 let placeTimer = 0;
 
 canvas.addEventListener('mousedown', (event) => {
-  if (!pointer.locked) return;
+  // Dig/place even when pointer lock is unavailable — otherwise the client is
+  // unusable inside an iframe, which is exactly where people try it first.
   if (event.button === 0) { mining = true; doDig(); }
   if (event.button === 2) { doPlace(); placeTimer = performance.now(); }
+  if (!pointer.locked) requestLock();
   event.preventDefault();
 });
 window.addEventListener('mouseup', (event) => {
@@ -1044,7 +1171,7 @@ function raycast(maxDistance = 6) {
 const FACE_OFFSET = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]];
 
 function doDig() {
-  const hit = raycast();
+  const hit = targetBlock || raycast();
   if (!hit) return;
   net.send({ t: 'break', x: hit.x, y: hit.y, z: hit.z });
   // optimistic update so the world feels instant; the server echo confirms it
@@ -1052,7 +1179,7 @@ function doDig() {
 }
 
 function doPlace() {
-  const hit = raycast();
+  const hit = targetBlock || raycast();
   if (!hit) return;
   net.send({ t: 'place', x: hit.x, y: hit.y, z: hit.z, face: hit.face });
 }
@@ -1207,7 +1334,18 @@ function updateDebug() {
     `ping ${state.ping}ms  tick ${state.tick}\n` +
     `hp ${player.health}  food ${player.food}  gm ${player.gamemode}\n` +
     `mode ${player.flying ? 'flying' : player.onGround ? 'ground' : 'air'}  ` +
-    `entities ${player.entities.length}`;
+    `entities ${player.entities.length}\n` +
+    `online ${player.players.length}` +
+    (player.players.length
+      ? `: ${player.players
+          .slice(0, 6)
+          .map((p) => p.display || p.name)
+          .join(', ')}${player.players.length > 6 ? '…' : ''}`
+      : '') +
+    (targetBlock
+      ? `\nlooking at ${stateName(targetBlock.state)}${targetBlock.state}` +
+        ` @ ${targetBlock.x} ${targetBlock.y} ${targetBlock.z}`
+      : '\nlooking at —');
 }
 
 // ------------------------------------------------------------------ main loop
@@ -1245,6 +1383,9 @@ function frame(now) {
   }
   const eyeHeight = player.pos.y - player.eye.y > 0 ? player.pos.y - player.eye.y : 1.62;
   view.eye = [view.smoothPlayer.x, view.smoothPlayer.y + eyeHeight, view.smoothPlayer.z];
+
+  // --- what is under the crosshair (dig, place and the outline all use this)
+  targetBlock = raycast(6);
 
   // --- continuous mining / placing while the button is held
   if (mining && now - placeTimer > 220) {
@@ -1361,6 +1502,29 @@ function draw() {
 
   // --- entities as little boxes, drawn with the same solid program
   drawEntities(solidProgram, viewProj, eye);
+
+  drawBlockOutline(viewProj);
+}
+
+/// The block the crosshair is on, cached once per frame (dig/place reuse it).
+let targetBlock = null;
+
+function drawBlockOutline(viewProj) {
+  if (!lineProgram || !targetBlock) return;
+  const grow = 0.003;
+  gl.useProgram(lineProgram.program);
+  gl.uniformMatrix4fv(lineProgram.uViewProj, false, viewProj);
+  gl.uniform3f(
+    lineProgram.uOffset,
+    targetBlock.x - grow,
+    targetBlock.y - grow,
+    targetBlock.z - grow,
+  );
+  gl.uniform3f(lineProgram.uScale, 1 + grow * 2, 1 + grow * 2, 1 + grow * 2);
+  gl.uniform4f(lineProgram.uColor, 0.05, 0.05, 0.06, 0.85);
+  gl.bindVertexArray(lineProgram.vao);
+  gl.drawArrays(gl.LINES, 0, 24);
+  gl.bindVertexArray(null);
 }
 
 function drawEntities(program, viewProj, eye) {
@@ -1410,6 +1574,8 @@ function pushBox(out, x0, y0, z0, x1, y1, z1, rgb) {
 //   ?rd=4      render distance in chunks
 //   ?auto=1    skip the overlay (assume the mouse will be captured)
 //   ?fov=80    field of view in degrees
+//   ?nolock=1  never ask for pointer lock (drag to look) — used by tests
+//   ?mesh=0    skip meshing (input tests do not need geometry)
 {
   const params = new URLSearchParams(location.search);
   const rd = Number(params.get('rd'));
@@ -1420,6 +1586,10 @@ function pushBox(out, x0, y0, z0, x1, y1, z1, rgb) {
   // diagnostics: ?draw=0 / ?mesh=0 isolate the two halves of the frame
   if (params.get('draw') === '0') window.__noDraw = true;
   if (params.get('mesh') === '0') window.__noMesh = true;
+  if (params.get('nolock') === '1') {
+    window.__noLock = true;
+    pointer.fallback = true; // tests use the drag path exclusively
+  }
 }
 
 buildPalette();

@@ -21,7 +21,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use menace_bot::{Bot, BotConfig, Event};
+use menace_bot::{Bot, BotConfig};
 use menace_gateway::Gateway;
 
 fn server_address() -> Option<String> {

@@ -37,6 +37,21 @@ channels.
 | `snapshot() -> Snapshot` | state + entities + players in one consistent read |
 | `tick() -> u64`, `latency_ms() -> i32`, `is_connected() -> bool` | liveness |
 
+### Who else is here
+
+`snapshot.players` is the tab list, keyed by UUID: `name`, `gamemode`, `latency`, `listed`,
+`display_name`. It is filled from `Player Info Update` (0x3A), the same packet the vanilla client
+uses, so it also works on servers where you never see the other players. New arrivals show up as
+`Event::PlayerJoined`, departures as `Event::PlayerLeft(uuid)`.
+
+```rust
+for info in bot.snapshot().players.values() {
+    println!("{} ({} ms, gamemode {})", info.name, info.latency, info.gamemode);
+}
+```
+
+The `players` example does exactly this; `watch` uses the same data to walk to whoever asks.
+
 ## Moving
 
 ```rust

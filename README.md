@@ -84,6 +84,10 @@ second-ish while the client runs — useful when something looks stuck.
 * the palette strip above the hotbar fills hotbar slots with creative items —
   click a swatch, then right-click in the world to place
 * `GET /api/status` returns a small JSON snapshot (position, chunks, ping, clients)
+* `GET /api/block?x=0&y=64&z=0` returns one block from the bot's own world, which is how the
+  tests check a dig or a place actually reached the server
+* if the browser refuses pointer lock (embedded previews do), hold a mouse button and drag to
+  look around — clicks still dig and place
 
 ---
 
@@ -119,6 +123,7 @@ Ready-made examples (each takes `-- server username`):
 | `cargo run -p menace-bot --example tunnel` | dig a 3×2 corridor, walking forward as it opens |
 | `cargo run -p menace-bot --example house` | build a hut from a blueprint using creative-mode placement |
 | `cargo run -p menace-bot --example smoke` | end-to-end self-test: join, walk, dig, place, chat, snapshot |
+| `cargo run -p menace-bot --example players` | read the tab list: who is on the server, gamemode, ping |
 | `cargo run -p menace-bot --example inspect` | dump the spawn column and chunk sections (decoder debugging) |
 
 See [`docs/library.md`](docs/library.md) for the full API tour.

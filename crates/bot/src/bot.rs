@@ -610,10 +610,13 @@ fn run_loop(
                 match r.varint() {
                     Ok(packet_id) => {
                         let data = r.rest();
-                        if std::env::var_os("MENACE_TRACE").is_some() && packet_id == 0x24 {
+                        trace_packet("play", packet_id, data.len());
+                        if std::env::var_os("MENACE_TRACE").is_some()
+                            && (packet_id == 0x24 || packet_id == 0x3A)
+                        {
                             eprintln!(
-                                "[play] chunk packet head: {:02x?}",
-                                &data[..data.len().min(24)]
+                                "[play] 0x{packet_id:02X} head: {:02x?}",
+                                &data[..data.len().min(48)]
                             );
                         }
                         let sections = shared.world.read().unwrap().section_count().max(1);
@@ -1149,6 +1152,9 @@ fn handle_packet(
             let _ = ev_tx.send(Event::Chat(entry));
         }
         Packet::PlayerInfoUpdate(update) => {
+            if std::env::var_os("MENACE_TRACE").is_some() {
+                eprintln!("[play] player info: {} entries", update.entries.len());
+            }
             let mut new_players = Vec::new();
             let mut players = shared.players.write().unwrap();
             for entry in update.entries {

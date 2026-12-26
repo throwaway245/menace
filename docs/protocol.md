@@ -71,7 +71,7 @@ Clientbound (id, name, why we read it):
 | 0x24 | Chunk Data and Update Light | the world |
 | 0x28 | Login (play) | entity id, gamemode, dimension, view distance, registry NBT |
 | 0x32 | Ping | pong (latency) |
-| 0x3A | Player Info Update | tab list, and who is who |
+| 0x3A | Player Info Update | tab list: names, gamemode, latency |
 | 0x3C | Synchronize Player Position | authoritative teleport / correction |
 | 0x43 | Update Section Blocks | single-block changes |
 | 0x4E | Set Center Chunk | tracking centre |
@@ -83,6 +83,26 @@ Serverbound: `0x00` Confirm Teleportation, `0x04` Chat Command, `0x05` Chat Mess
 `0x07` Client Command, `0x08` Client Information, `0x10` Interact, `0x12` Keep Alive,
 `0x13`–`0x16` movement, `0x1D` Player Action, `0x1E` Player Command, `0x1F` Player Input,
 `0x20` Pong, `0x28` Set Held Item, `0x2F` Swing Arm, `0x31` Use Item On, `0x32` Use Item.
+
+### Player Info Update (0x3A)
+
+This is the one packet whose layout is easy to get *nearly* right. It opens with a bitmask of
+actions, and each entry then carries only the fields for the bits that are set:
+
+| bit | action | fields |
+| --- | --- | --- |
+| 0x01 | add player | name (String), properties (name/value/optional signature — skin data) |
+| 0x02 | initialize chat | optional session: UUID, expiry, key, signature |
+| 0x04 | game mode | VarInt |
+| 0x08 | listed | bool |
+| 0x10 | latency | VarInt |
+| 0x20 | display name | optional chat component |
+| 0x40 | list order | VarInt |
+
+Since 1.19.3 `add player` is **only** the profile. Reading a gamemode and a latency inside it — the
+1.18 layout — runs the reader out of bytes a few fields later, the packet is dropped, and the tab
+list stays empty with no error anyone notices. `crates/protocol/src/packets.rs` has a regression
+test built from a byte string a real 1.20.1 server sent us.
 
 ### Client Information
 

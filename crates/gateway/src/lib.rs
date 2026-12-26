@@ -242,6 +242,27 @@ fn handle_http(
                 .to_string();
             let _ = http::write_response(&mut stream, &Response::json(body));
         }
+        // Server-truth block query: the page's own world is edited optimistically
+        // when you dig, so this is the only way to check what the server thinks.
+        "/api/block" => {
+            match block_query(&request.query, &bot) {
+                Some((x, y, z, name)) => {
+                    let body = Json::obj()
+                        .with("x", x as i64)
+                        .with("y", y as i64)
+                        .with("z", z as i64)
+                        .with("name", name)
+                        .to_string();
+                    let _ = http::write_response(&mut stream, &Response::json(body));
+                }
+                None => {
+                    let _ = http::write_response(
+                        &mut stream,
+                        &Response::text(400, "expected ?x=<int>&y=<int>&z=<int>"),
+                    );
+                }
+            }
+        }
         "/ws" => {
             if !request.wants_websocket() {
                 let _ = http::write_response(
@@ -264,6 +285,37 @@ fn handle_http(
             let _ = http::write_response(&mut stream, &Response::not_found());
         }
     }
+}
+
+/// Pull `x`, `y`, `z` out of a query string, ignoring anything else.
+fn query_xyz(query: &str) -> Option<(i32, i32, i32)> {
+    let mut x = None;
+    let mut y = None;
+    let mut z = None;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let Ok(parsed) = value.parse::<i32>() else {
+            continue;
+        };
+        match key {
+            "x" => x = Some(parsed),
+            "y" => y = Some(parsed),
+            "z" => z = Some(parsed),
+            _ => {}
+        }
+    }
+    Some((x?, y?, z?))
+}
+
+/// `GET /api/block?x=&y=&z=` — one block, read out of the bot's world.
+fn block_query(query: &str, bot: &Arc<Bot>) -> Option<(i32, i32, i32, String)> {
+    let (x, y, z) = query_xyz(query)?;
+    let world = bot.world();
+    let state = world.get_block(x, y, z);
+    let name = menace_world::BlockTable::get().name(state).to_string();
+    Some((x, y, z, name))
 }
 
 fn spawn_client(
@@ -572,9 +624,11 @@ fn pump_loop(bot: Arc<Bot>, clients: Arc<Mutex<Vec<Client>>>, shutdown: Arc<Atom
             let snapshot = bot.shared().snapshot();
             ptrace(13);
             let entities: Vec<_> = snapshot.entities.values().cloned().collect();
+            let players: Vec<_> = snapshot.players.values().cloned().collect();
             let json = proto::encode_state(
                 &snapshot.player,
                 &entities,
+                &players,
                 ENTITY_LIMIT,
                 bot.tick(),
                 bot.latency_ms(),
@@ -596,6 +650,16 @@ fn pump_loop(bot: Arc<Bot>, clients: Arc<Mutex<Vec<Client>>>, shutdown: Arc<Atom
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_query_parses_coordinates() {
+        assert_eq!(query_xyz("x=1&y=-64&z=30"), Some((1, -64, 30)));
+        assert_eq!(query_xyz("z=7&x=-3&y=69"), Some((-3, 69, 7)));
+        // extra parameters are ignored, junk is a 400 rather than a panic
+        assert_eq!(query_xyz("x=1&y=2&z=3&unit=1"), Some((1, 2, 3)));
+        assert_eq!(query_xyz("x=1&y=2"), None);
+        assert_eq!(query_xyz("x=1&y=two&z=3"), None);
+    }
 
     #[test]
     fn outgoing_messages_are_cloneable_and_debuggable() {

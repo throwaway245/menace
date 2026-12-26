@@ -82,7 +82,27 @@ teleports back — that is the "my bot won't walk" symptom. So the bot:
 ## Gateway: the browser wire format
 
 One WebSocket at `/ws`, plus a tiny HTTP surface: `GET /` (the client), `GET /api/status`,
-`GET /api/blocks` (registry dump for tooling), and static files under `/static/`.
+`GET /api/blocks` (registry dump for tooling), `GET /api/block?x=&y=&z=` (one block, read out of
+the bot's world — server truth, unlike the page's optimistic copy), and static files under
+`/static/`.
+
+### Mouse input, and why it does not need pointer lock
+
+The page uses pointer lock when the browser grants it, and falls back to "hold a button and drag"
+when it does not: a sandboxed `<iframe>` (which is how most people first see the page) refuses
+pointer lock outright, and a request that is refused must not cost you the ability to look around.
+Clicks always dig/place, whether or not the pointer is captured. When the mouse is aiming, the
+local view wins over the yaw in the state snapshot for a few hundred milliseconds, so the server
+cannot snap the camera back mid-drag.
+
+Two URL flags exist for automated tests, because headless Chromium hangs its renderer on a
+pointer-lock request (the page then looks frozen to the driver) and a software GL stack cannot
+mesh a whole world in a useful amount of time:
+
+| flag | effect |
+| --- | --- |
+| `?nolock=1` | never request pointer lock; the drag fallback is the only aim path |
+| `?mesh=0` | skip meshing entirely; world data still arrives, so dig/place/raycast still work |
 
 ### Server → browser
 

@@ -14,7 +14,7 @@
 //!     text frames, one JSON object per message
 //! ```
 
-use menace_bot::{Entity, PlayerState, Vec3};
+use menace_bot::{Entity, PlayerInfo, PlayerState, Vec3};
 use menace_json::Json;
 use menace_world::{BlockTable, World};
 
@@ -151,6 +151,7 @@ fn round(v: f64, places: u32) -> f64 {
 pub fn encode_state(
     player: &PlayerState,
     entities: &[Entity],
+    players: &[PlayerInfo],
     entity_limit: usize,
     tick: u64,
     latency: i32,
@@ -208,6 +209,23 @@ pub fn encode_state(
         );
     }
     root = root.with("entities", Json::Array(list));
+
+    // The tab list, so the page can say who else is here. Unlisted players are
+    // included: "listed" only controls the tab list on the server's side.
+    let mut tab = Vec::new();
+    for info in players.iter().take(entity_limit) {
+        tab.push(
+            Json::obj()
+                .with("name", info.name.clone())
+                .with("gamemode", info.gamemode as i64)
+                .with("latency", info.latency as i64)
+                .with(
+                    "display",
+                    info.display_name.clone().unwrap_or_else(|| info.name.clone()),
+                ),
+        );
+    }
+    root = root.with("players", Json::Array(tab));
     root.to_string()
 }
 
@@ -286,9 +304,24 @@ mod tests {
     #[test]
     fn state_json_is_valid_json() {
         let player = PlayerState::default();
-        let json = encode_state(&player, &[], 32, 7, 12, true);
+        let players = vec![PlayerInfo {
+            name: "Menace".into(),
+            gamemode: 1,
+            latency: 3,
+            ..Default::default()
+        }];
+        let json = encode_state(&player, &[], &players, 32, 7, 12, true);
         let parsed = Json::parse(&json).expect("valid json");
         assert_eq!(parsed.get("t").and_then(|v| v.as_str()), Some("state"));
         assert_eq!(parsed.path("player.health").and_then(|v| v.as_f64()), Some(20.0));
+        // the tab list reaches the page, display name falling back to the name
+        assert_eq!(
+            parsed.path("players.0.name").and_then(|v| v.as_str()),
+            Some("Menace")
+        );
+        assert_eq!(
+            parsed.path("players.0.display").and_then(|v| v.as_str()),
+            Some("Menace")
+        );
     }
 }

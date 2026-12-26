@@ -780,6 +780,8 @@ fn parse_player_info(r: &mut Reader) -> Result<PlayerInfoUpdate> {
             ..Default::default()
         };
         if actions & 0x01 != 0 {
+            // Since 1.19.3 the "add player" action carries the profile only:
+            // game mode, latency, listed and display name are separate actions.
             e.name = Some(r.string()?);
             let props = r.varint()?;
             for _ in 0..props.max(0) {
@@ -788,11 +790,6 @@ fn parse_player_info(r: &mut Reader) -> Result<PlayerInfoUpdate> {
                 if r.bool()? {
                     let _sig = r.string()?;
                 }
-            }
-            e.gamemode = Some(r.varint()? as u8);
-            e.latency = Some(r.varint()?);
-            if r.bool()? {
-                e.display_name = Some(read_chat(r, false, None)?.plain);
             }
         }
         if actions & 0x02 != 0 {
@@ -824,6 +821,12 @@ fn parse_player_info(r: &mut Reader) -> Result<PlayerInfoUpdate> {
             };
         }
         if actions & 0x40 != 0 {
+            // list order is a VarInt priority, not a bool
+            let _order = r.varint()?;
+        }
+        if actions & 0x80 != 0 {
+            // "update hat" only exists in 1.19.3; tolerate it in case a
+            // server still sends it
             let _ = r.bool()?;
         }
         entries.push(e);
@@ -881,4 +884,70 @@ pub fn parse_biome_registry(codec: &Tag) -> BTreeMap<i32, String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bytes captured from a vanilla 1.20.1 server for our own join:
+    /// actions 0x3f (add player, chat, game mode, listed, latency, display
+    /// name), one entry, creative (1), listed, 0 ms, no display name.
+    ///
+    /// The point of this test: since 1.19.3 `add player` carries **only** the
+    /// profile (name + properties). Game mode and latency are their own
+    /// actions — getting that wrong runs the reader out of bytes on a real
+    /// server, and the packet is dropped silently.
+    const PLAYER_INFO_REAL: &[u8] = &[
+        0x3f, 0x01, // actions, one entry
+        0x30, 0x5d, 0x93, 0xd5, 0xa7, 0x69, 0x39, 0xb9, 0x9b, 0x1c, 0xd4, 0x30, 0x58, 0x12, 0xd4,
+        0x89, // uuid
+        0x07, b'M', b'e', b'n', b'a', b'c', b'e', b'8', // name
+        0x00, // no properties
+        0x00, // no chat session
+        0x01, // game mode: creative
+        0x01, // listed
+        0x00, // latency: 0 ms
+        0x00, // no display name
+    ];
+
+    #[test]
+    fn player_info_update_from_a_real_server() {
+        let packet = play_packet(clientbound::play::PLAYER_INFO_UPDATE, PLAYER_INFO_REAL, 24)
+            .expect("real 0x3A payload must parse");
+        match packet {
+            Packet::PlayerInfoUpdate(update) => {
+                assert_eq!(update.actions, 0x3f);
+                assert_eq!(update.entries.len(), 1);
+                let entry = &update.entries[0];
+                assert_eq!(entry.name.as_deref(), Some("Menace8"));
+                assert_eq!(entry.gamemode, Some(1));
+                assert_eq!(entry.listed, Some(true));
+                assert_eq!(entry.latency, Some(0));
+                assert_eq!(entry.display_name, None);
+            }
+            other => panic!("expected PlayerInfoUpdate, got {}", other.name()),
+        }
+    }
+
+    #[test]
+    fn player_info_update_single_action_only_touches_its_field() {
+        // A latency-only update must not need any other field to be present.
+        let mut payload = vec![0x10, 0x01];
+        payload.extend_from_slice(&[0x11; 16]);
+        payload.push(0x2a); // latency 42
+        match play_packet(clientbound::play::PLAYER_INFO_UPDATE, &payload, 24) {
+            Ok(Packet::PlayerInfoUpdate(update)) => {
+                assert_eq!(update.entries[0].latency, Some(42));
+                assert_eq!(update.entries[0].name, None);
+                assert_eq!(update.entries[0].gamemode, None);
+            }
+            other => panic!("expected PlayerInfoUpdate, got {other:?}"),
+        }
+        // An empty list (what the server sends before anyone is listed) parses.
+        match play_packet(clientbound::play::PLAYER_INFO_UPDATE, &[0x01, 0x00], 24) {
+            Ok(Packet::PlayerInfoUpdate(update)) => assert!(update.entries.is_empty()),
+            other => panic!("expected PlayerInfoUpdate, got {other:?}"),
+        }
+    }
 }
