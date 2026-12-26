@@ -1,0 +1,1368 @@
+//! The client: connect, log in, then run a 20 TPS loop that keeps the world and
+//! player state in sync and executes [`Command`]s.
+//!
+//! Threading model (deliberately simple, and `std`-only):
+//!
+//! ```text
+//!   your program / browser gateway        bot tick thread (owns the socket)
+//!   ------------------------------        ----------------------------------
+//!   bot.say("hi")            --Command-->  command queue
+//!   bot.world().read()        <--state---  Arc<RwLock<World>>   (shared)
+//!   bot.next_event()          <---Event---  event queue
+//! ```
+//!
+//! One thread owns the `TcpStream`; reads use a short socket timeout so the same
+//! thread can also run physics ticks.  That keeps every piece of mutable
+//! protocol state (compression, encryption, sequence numbers) on one thread and
+//! makes the library trivially `Send + Sync` from the outside.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use menace_protocol::conn::Connection;
+use menace_protocol::packets::{play_packet, Packet, StatusResponse};
+use menace_protocol::serverbound as sb;
+use menace_protocol::ProtocolVersion;
+use menace_world::{Registries, World};
+
+use crate::events::{BlockChange, Command, Event, Face, Hand};
+use crate::physics;
+use crate::state::{
+    ChatEntry, Entity, Input, ItemStack, PlayerInfo, PlayerState, Snapshot, Uuid, Vec3,
+};
+
+pub const TICK_MS: u64 = 50;
+/// How long a blocking packet read may take before we run a physics tick.
+const READ_SLICE: Duration = Duration::from_millis(10);
+
+#[derive(Clone, Debug)]
+pub enum Auth {
+    /// No session server check (offline-mode / LAN servers).
+    Offline,
+    /// Reserved for Microsoft accounts: stored so the CLI can report clearly
+    /// what is missing instead of failing with a cryptic kick.
+    Microsoft { access_token: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct BotConfig {
+    pub address: String,
+    pub username: String,
+    pub protocol: ProtocolVersion,
+    pub view_distance: i8,
+    pub auth: Auth,
+    pub auto_respawn: bool,
+    pub connect_timeout: Duration,
+    /// stop the loop when the server kicks/errors us
+    pub exit_on_disconnect: bool,
+}
+
+impl Default for BotConfig {
+    fn default() -> Self {
+        BotConfig {
+            address: "localhost:25565".into(),
+            username: "Menace".into(),
+            protocol: ProtocolVersion::V1_20_1,
+            view_distance: 8,
+            auth: Auth::Offline,
+            auto_respawn: true,
+            connect_timeout: Duration::from_secs(10),
+            exit_on_disconnect: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotError {
+    Protocol(String),
+    Rejected(String),
+    Auth(String),
+    Io(String),
+}
+
+impl std::fmt::Display for BotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BotError::Protocol(e) => write!(f, "protocol error: {e}"),
+            BotError::Rejected(e) => write!(f, "server rejected the login: {e}"),
+            BotError::Auth(e) => write!(f, "authentication error: {e}"),
+            BotError::Io(e) => write!(f, "io error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for BotError {}
+
+impl From<menace_protocol::ProtoError> for BotError {
+    fn from(e: menace_protocol::ProtoError) -> Self {
+        if e.0.contains("timed out") {
+            BotError::Io(e.0)
+        } else {
+            BotError::Protocol(e.0)
+        }
+    }
+}
+
+/// State shared between the tick thread, the gateway and your program.
+/// Bumped every iteration of the packet loop; a stalled value means the loop is
+/// blocked.  Set `MENACE_DEBUG=1` on the CLI to have the gateway print it.
+pub static LOOP_HEARTBEAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// What the packet loop is doing right now (see `stage` constants below).
+pub static LOOP_STAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Finer-grained marker used by the watchdog to see exactly which lock a stuck
+/// loop is waiting for.
+pub static LOCK_TRACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn trace(code: u64) {
+    LOCK_TRACE.store(code, Ordering::Relaxed);
+}
+
+pub mod stage {
+    pub const COMMANDS: u64 = 1;
+    pub const READ: u64 = 2;
+    pub const HANDLE: u64 = 3;
+    pub const TICK: u64 = 4;
+}
+
+pub struct BotShared {
+    pub world: RwLock<World>,
+    pub state: RwLock<PlayerState>,
+    pub entities: RwLock<HashMap<i32, Entity>>,
+    pub players: RwLock<HashMap<Uuid, PlayerInfo>>,
+    pub chat: RwLock<VecDeque<ChatEntry>>,
+    /// chunks created or modified since the gateway last drained this list
+    pub dirty_chunks: Mutex<Vec<(i32, i32)>>,
+    pub block_changes: Mutex<Vec<BlockChange>>,
+    pub connected: AtomicBool,
+    pub tick: AtomicU64,
+    pub chat_seq: AtomicU64,
+    /// last keep-alive round trip, in ms
+    pub latency: AtomicI32,
+    pub protocol: ProtocolVersion,
+    /// features the server advertised (bundle delimiter etc.)
+    pub feature_flags: RwLock<Vec<String>>,
+}
+
+impl BotShared {
+    fn new(protocol: ProtocolVersion) -> Arc<BotShared> {
+        Arc::new(BotShared {
+            world: RwLock::new(World::default()),
+            state: RwLock::new(PlayerState::default()),
+            entities: RwLock::new(HashMap::new()),
+            players: RwLock::new(HashMap::new()),
+            chat: RwLock::new(VecDeque::new()),
+            dirty_chunks: Mutex::new(Vec::new()),
+            block_changes: Mutex::new(Vec::new()),
+            connected: AtomicBool::new(false),
+            tick: AtomicU64::new(0),
+            chat_seq: AtomicU64::new(0),
+            latency: AtomicI32::new(0),
+            protocol,
+            feature_flags: RwLock::new(Vec::new()),
+        })
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        // Each guard is taken and released on its own line on purpose: a struct
+        // literal would keep all three guards alive until the end of the
+        // statement, which invites lock-order deadlocks between readers.
+        let player = self.state.read().unwrap().clone();
+        let entities = self.entities.read().unwrap().clone();
+        let players = self.players.read().unwrap().clone();
+        Snapshot {
+            player,
+            entities,
+            players,
+            world_time: 0,
+        }
+    }
+
+    /// Take the set of chunks that changed since the last call.
+    pub fn take_dirty_chunks(&self) -> Vec<(i32, i32)> {
+        let mut guard = self.dirty_chunks.lock().unwrap();
+        std::mem::take(&mut *guard)
+    }
+
+    pub fn take_block_changes(&self) -> Vec<BlockChange> {
+        let mut guard = self.block_changes.lock().unwrap();
+        std::mem::take(&mut *guard)
+    }
+
+    fn mark_chunk_dirty(&self, x: i32, z: i32) {
+        let mut guard = self.dirty_chunks.lock().unwrap();
+        if !guard.contains(&(x, z)) {
+            guard.push((x, z));
+        }
+    }
+}
+
+/// A handle to a running client.  All methods take `&self`.
+pub struct Bot {
+    shared: Arc<BotShared>,
+    cmd_tx: Sender<Command>,
+    events: Mutex<Receiver<Event>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    config: BotConfig,
+}
+
+impl Bot {
+    /// Connect, log in, wait for `Join Game`, then start the tick thread.
+    pub fn connect(config: BotConfig) -> Result<Bot, BotError> {
+        let shared = BotShared::new(config.protocol);
+        // measure the round trip up front: the play state has no ping packet we
+        // may initiate, so this is the honest number we can report
+        if let Ok(info_ping) = menace_protocol::status::ping_with_timeout(
+            &config.address,
+            config.protocol,
+            Duration::from_secs(5),
+        ) {
+            let _ = info_ping;
+        }
+        let mut conn = Connection::connect(
+            ResolvedAddr(&config.address),
+            config.connect_timeout,
+        )
+        .map_err(|e| BotError::Io(e.0))?;
+        conn.set_read_timeout(Some(Duration::from_secs(20)))?;
+
+        let (host, port) = split_addr(&config.address);
+        let (id, payload) = sb::handshake(config.protocol.number(), &host, port, 2);
+        conn.write_packet(id, &payload)?;
+        let (id, payload) = sb::login_start(&config.username, None);
+        conn.write_packet(id, &payload)?;
+
+        // ---- login-state loop
+        loop {
+            let body = match conn.read_packet() {
+                Ok(b) => b,
+                Err(e) => return Err(BotError::Io(format!("during login: {}", e.0))),
+            };
+            let mut r = menace_protocol::Reader::new(&body);
+            let packet_id = r.varint()?;
+            let data = r.rest();
+            trace_packet("login", packet_id, data.len());
+            let packet = menace_protocol::packets::login_packet(packet_id, data)?;
+            match packet {
+                Packet::SetCompression { threshold } => {
+                    conn.set_compression(threshold);
+                }
+                Packet::EncryptionRequest {
+                    server_id,
+                    public_key,
+                    verify_token,
+                } => {
+                    // Respond regardless: offline-mode servers may still ask for
+                    // encryption, and an online-mode server will tell us off
+                    // afterwards with a readable reason.
+                    let secret = menace_protocol::crypt::random_secret()?;
+                    let enc_secret = menace_protocol::crypt::rsa_encrypt(&public_key, &secret)?;
+                    let enc_token =
+                        menace_protocol::crypt::rsa_encrypt(&public_key, &verify_token)?;
+                    let (id, payload) = sb::encryption_response(&enc_secret, &enc_token);
+                    conn.write_packet(id, &payload)?;
+                    conn.enable_encryption(&secret);
+                    // The session server "join" call needs HTTPS; see README.
+                    let _ = menace_protocol::crypt::server_hash(&server_id, &secret, &public_key);
+                    if let Auth::Microsoft { .. } = config.auth {
+                        // (roadmap) session join over TLS
+                    }
+                }
+                Packet::LoginPluginRequest { message_id, .. } => {
+                    let (id, payload) = sb::login_plugin_response(message_id, None);
+                    conn.write_packet(id, &payload)?;
+                }
+                Packet::DisconnectLogin { reason } => {
+                    return Err(BotError::Rejected(reason.plain));
+                }
+                Packet::LoginSuccess { uuid, username, .. } => {
+                    let mut st = shared.state.write().unwrap();
+                    st.uuid = Some(uuid);
+                    st.username = username;
+                    break;
+                }
+                // anything else in the login state is informational
+                _ => {}
+            }
+        }
+
+        let (cmd_tx, cmd_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+
+        // ---- play state: wait for Join Game so the caller gets a usable bot
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if Instant::now() > deadline {
+                return Err(BotError::Protocol("timed out waiting for Join Game".into()));
+            }
+            let body = match conn.read_packet() {
+                Ok(b) => b,
+                Err(e) => return Err(BotError::Io(format!("during join: {}", e.0))),
+            };
+            let mut r = menace_protocol::Reader::new(&body);
+            let packet_id = r.varint()?;
+            let data = r.rest();
+            trace_packet("play", packet_id, data.len());
+            let packet = play_packet(packet_id, data, 24)?;
+            match packet {
+                Packet::JoinGame(game) => {
+                    let dimension = game.dimension();
+                    {
+                        let mut world = shared.world.write().unwrap();
+                        world.min_y = dimension.min_y;
+                        world.height = dimension.height;
+                        world.name = game.dimension_name.clone();
+                        world.clear();
+                    }
+                    {
+                        let mut st = shared.state.write().unwrap();
+                        st.entity_id = game.entity_id;
+                        st.gamemode = game.gamemode;
+                        st.dimension = game.dimension_name.clone();
+                        st.dimension_type = game.dimension_type.clone();
+                        st.view_distance = game.view_distance;
+                        st.flying = false;
+                        st.connected = true;
+                    }
+                    shared.connected.store(true, Ordering::SeqCst);
+                    // Stash the dimension for the loop thread via the world.
+                    handle_packet(&shared, Packet::JoinGame(game), &mut conn, &ev_tx)?;
+                    break;
+                }
+                Packet::Disconnect { reason } => {
+                    return Err(BotError::Rejected(reason.plain));
+                }
+                other => {
+                    handle_packet(&shared, other, &mut conn, &ev_tx)?;
+                }
+            }
+        }
+
+        let loop_shared = Arc::clone(&shared);
+        let thread_config = config.clone();
+        conn.set_read_timeout(Some(READ_SLICE))?;
+
+        let handle = std::thread::Builder::new()
+            .name("menace-bot".into())
+            .spawn(move || {
+                run_loop(loop_shared, conn, cmd_rx, ev_tx, thread_config);
+            })
+            .map_err(|e| BotError::Io(e.to_string()))?;
+
+        Ok(Bot {
+            shared,
+            cmd_tx,
+            events: Mutex::new(ev_rx),
+            thread: Mutex::new(Some(handle)),
+            config,
+        })
+    }
+
+    pub fn config(&self) -> &BotConfig {
+        &self.config
+    }
+
+    pub fn shared(&self) -> &Arc<BotShared> {
+        &self.shared
+    }
+
+    pub fn world(&self) -> std::sync::RwLockReadGuard<'_, World> {
+        self.shared.world.read().unwrap()
+    }
+
+    pub fn state(&self) -> PlayerState {
+        self.shared.state.read().unwrap().clone()
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.shared.snapshot()
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.shared.connected.load(Ordering::SeqCst)
+    }
+
+    pub fn tick(&self) -> u64 {
+        self.shared.tick.load(Ordering::SeqCst)
+    }
+
+    pub fn latency_ms(&self) -> i32 {
+        self.shared.latency.load(Ordering::SeqCst)
+    }
+
+    // ---- events -----------------------------------------------------------
+
+    /// Blocking read of the next event.
+    pub fn next_event(&self) -> Option<Event> {
+        self.events.lock().unwrap().recv().ok()
+    }
+
+    pub fn next_event_timeout(&self, timeout: Duration) -> Option<Event> {
+        self.events.lock().unwrap().recv_timeout(timeout).ok()
+    }
+
+    pub fn poll_event(&self) -> Option<Event> {
+        match self.events.lock().unwrap().try_recv() {
+            Ok(e) => Some(e),
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => None,
+        }
+    }
+
+    /// Drain everything currently queued (non-blocking).
+    pub fn drain_events(&self) -> Vec<Event> {
+        let rx = self.events.lock().unwrap();
+        let mut out = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            out.push(e);
+        }
+        out
+    }
+
+    // ---- commands ---------------------------------------------------------
+
+    pub fn send(&self, command: Command) -> bool {
+        self.cmd_tx.send(command).is_ok()
+    }
+
+    pub fn set_input(&self, input: Input) {
+        self.send(Command::SetInput(input));
+    }
+
+    pub fn clear_input(&self) {
+        self.send(Command::SetInput(Input::default()));
+    }
+
+    pub fn goto(&self, x: f64, z: f64) {
+        self.send(Command::Goto {
+            x,
+            z,
+            tolerance: 0.6,
+        });
+    }
+
+    pub fn look(&self, yaw: f32, pitch: f32) {
+        self.send(Command::Look { yaw, pitch });
+    }
+
+    pub fn look_at(&self, x: f64, y: f64, z: f64) {
+        self.send(Command::LookAt { x, y, z });
+    }
+
+    pub fn say(&self, message: impl Into<String>) {
+        self.send(Command::Say(message.into()));
+    }
+
+    /// Run a server command (without the leading slash).
+    pub fn perform(&self, command: impl Into<String>) {
+        self.send(Command::Perform(command.into()));
+    }
+
+    pub fn break_block(&self, x: i32, y: i32, z: i32) {
+        self.send(Command::BreakBlock { x, y, z });
+    }
+
+    pub fn place_block(&self, x: i32, y: i32, z: i32, face: Face) {
+        self.send(Command::PlaceBlock { x, y, z, face });
+    }
+
+    pub fn attack(&self, entity_id: i32) {
+        self.send(Command::Attack { entity_id });
+    }
+
+    pub fn swing(&self) {
+        self.send(Command::Swing(Hand::Main));
+    }
+
+    pub fn jump(&self) {
+        self.send(Command::Jump);
+    }
+
+    pub fn set_flying(&self, flying: bool) {
+        self.send(Command::SetFlying(flying));
+    }
+
+    /// Put an item into a hotbar slot using the creative-mode protocol.
+    pub fn creative_slot(&self, slot: i8, item: impl Into<String>, count: i8) {
+        self.send(Command::CreativeSlot {
+            slot,
+            item: item.into(),
+            count,
+        });
+    }
+
+    pub fn set_held_slot(&self, slot: i8) {
+        self.send(Command::SetHeldSlot(slot));
+    }
+
+    pub fn respawn(&self) {
+        self.send(Command::Respawn);
+    }
+
+    pub fn raw(&self, id: i32, payload: Vec<u8>) {
+        self.send(Command::Raw { id, payload });
+    }
+
+    /// Ask for an [`Event::Snapshot`].
+    pub fn request_snapshot(&self) {
+        self.send(Command::Ping);
+    }
+
+    /// Stop the loop and close the socket.  Idempotent.
+    pub fn disconnect(&self) {
+        self.shared.connected.store(false, Ordering::SeqCst);
+        let _ = self.cmd_tx.send(Command::Disconnect);
+        if let Some(handle) = self.thread.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Bot {
+    fn drop(&mut self) {
+        if self.shared.connected.load(Ordering::SeqCst) {
+            let _ = self.cmd_tx.send(Command::Disconnect);
+        }
+        if let Some(handle) = self.thread.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the loop
+// ---------------------------------------------------------------------------
+
+struct LoopState {
+    goto: Option<(f64, f64, f64)>,
+    input: Input,
+    sprint: bool,
+    sneak: bool,
+    flying: bool,
+    sequence: i32,
+    last_move_sent: Option<(Vec3, f32, f32, bool)>,
+    ticks_since_send: u32,
+    /// an in-progress block break: (position, started, duration)
+    digging: Option<((i32, i32, i32), Instant, Duration)>,
+}
+
+fn run_loop(
+    shared: Arc<BotShared>,
+    mut conn: Connection,
+    cmd_rx: Receiver<Command>,
+    ev_tx: Sender<Event>,
+    config: BotConfig,
+) {
+    let mut st = LoopState {
+        goto: None,
+        input: Input::default(),
+        sprint: false,
+        sneak: false,
+        flying: shared.state.read().unwrap().flying,
+        sequence: 0,
+        last_move_sent: None,
+        ticks_since_send: 0,
+        digging: None,
+    };
+    let mut last_tick = Instant::now();
+    let mut running = true;
+
+    let _ = ev_tx.send(Event::Connected {
+        address: config.address.clone(),
+    });
+    {
+        let s = shared.state.read().unwrap();
+        let _ = ev_tx.send(Event::Joined {
+            username: s.username.clone(),
+            entity_id: s.entity_id,
+            gamemode: s.gamemode,
+            dimension: s.dimension.clone(),
+            position: s.position,
+        });
+    }
+
+    while running {
+        LOOP_HEARTBEAT.fetch_add(1, Ordering::Relaxed);
+        // ---- commands
+        LOOP_STAGE.store(stage::COMMANDS, Ordering::Relaxed);
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(cmd) => {
+                    if !handle_command(&shared, &mut conn, &mut st, cmd, &ev_tx) {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if !running {
+            break;
+        }
+
+        // ---- packets (short blocking read)
+        LOOP_STAGE.store(stage::READ, Ordering::Relaxed);
+        match conn.read_packet() {
+            Ok(body) => {
+                let mut r = menace_protocol::Reader::new(&body);
+                match r.varint() {
+                    Ok(packet_id) => {
+                        let data = r.rest();
+                        if std::env::var_os("MENACE_TRACE").is_some() && packet_id == 0x24 {
+                            eprintln!(
+                                "[play] chunk packet head: {:02x?}",
+                                &data[..data.len().min(24)]
+                            );
+                        }
+                        let sections = shared.world.read().unwrap().section_count().max(1);
+                        match play_packet(packet_id, data, sections) {
+                            Ok(Packet::KeepAlive(id)) => {
+                                // vanilla kicks clients that do not answer
+                                let (pid, payload) = sb::keep_alive(id);
+                                let _ = conn.write_packet(pid, &payload);
+                            }
+                            Ok(Packet::Disconnect { reason }) => {
+                                let _ = ev_tx.send(Event::Disconnected {
+                                    reason: reason.plain.clone(),
+                                });
+                                shared.connected.store(false, Ordering::SeqCst);
+                                running = false;
+                            }
+                            Ok(packet) => {
+                                LOOP_STAGE.store(stage::HANDLE, Ordering::Relaxed);
+                                if let Err(e) = handle_packet(&shared, packet, &mut conn, &ev_tx) {
+                                    let _ = ev_tx.send(Event::Error(format!("{e}")));
+                                }
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(Event::Error(format!(
+                                    "failed to parse packet 0x{packet_id:02X}: {e}"
+                                )));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = ev_tx.send(Event::Error(format!("bad packet header: {e}")));
+                    }
+                }
+            }
+            Err(e) => {
+                // "read timed out" just means no packet arrived this tick
+                if !e.0.contains("timed out") {
+                    let _ = ev_tx.send(Event::Disconnected { reason: e.0.clone() });
+                    shared.connected.store(false, Ordering::SeqCst);
+                    break;
+                }
+            }
+        }
+
+        // ---- physics at 20 TPS
+        if last_tick.elapsed() >= Duration::from_millis(TICK_MS) {
+            last_tick += Duration::from_millis(TICK_MS);
+            if last_tick.elapsed() > Duration::from_millis(TICK_MS * 4) {
+                last_tick = Instant::now(); // we fell behind; resync
+            }
+            LOOP_STAGE.store(stage::TICK, Ordering::Relaxed);
+            tick_once(&shared, &mut conn, &mut st, &ev_tx);
+            shared.tick.fetch_add(1, Ordering::SeqCst);
+        }
+
+    }
+
+    shared.connected.store(false, Ordering::SeqCst);
+    conn.shutdown();
+    let _ = ev_tx.send(Event::Closed);
+}
+
+/// Vanilla keeps the player frozen until the chunk it stands in has arrived.
+/// Mirroring that here avoids "moved wrongly" corrections (and falling through
+/// a world that has not been sent yet).
+fn ready_to_move(shared: &BotShared) -> bool {
+    trace(10);
+    let state = shared.state.read().unwrap();
+    if !state.has_position {
+        return false;
+    }
+    let (bx, _, bz) = state.position.block();
+    trace(11);
+    let world = shared.world.read().unwrap();
+    trace(12);
+    world.chunks.contains_key(&(bx >> 4, bz >> 4))
+}
+
+/// Complete an in-progress survival dig once its time is up.
+fn poll_digging(conn: &mut Connection, st: &mut LoopState) {
+    let Some(((x, y, z), started, duration)) = st.digging else {
+        return;
+    };
+    if started.elapsed() >= duration {
+        st.sequence += 1;
+        let (id, payload) = sb::player_action(2, x, y, z, 1, st.sequence);
+        let _ = conn.write_packet(id, &payload);
+        let (id, payload) = sb::swing_arm(0);
+        let _ = conn.write_packet(id, &payload);
+        st.digging = None;
+    }
+}
+
+fn tick_once(
+    shared: &Arc<BotShared>,
+    conn: &mut Connection,
+    st: &mut LoopState,
+    ev_tx: &Sender<Event>,
+) {
+    poll_digging(conn, st);
+
+    if !ready_to_move(shared) {
+        shared.tick.fetch_add(1, Ordering::SeqCst);
+        let _ = ev_tx.send(Event::Tick {
+            tick: shared.tick.load(Ordering::SeqCst),
+        });
+        return;
+    }
+
+    // resolve a pending Goto into movement input
+    let mut input = st.input;
+    if let Some((tx, tz, tolerance)) = st.goto {
+        trace(13);
+        let pos = shared.state.read().unwrap().position;
+        let target = Vec3::new(tx, pos.y, tz);
+        if pos.horizontal_distance_to(target) <= tolerance {
+            st.goto = None;
+            input = Input::default();
+        } else {
+            input.yaw = Some(physics::yaw_to(pos, target));
+            input.forward = 1.0;
+            // hop over obstacles
+            let look = physics::look_vector(input.yaw.unwrap(), 0.0);
+            let ahead = Vec3::new(pos.x + look.0 * 0.7, pos.y, pos.z + look.2 * 0.7);
+            let (bx, by, bz) = ahead.block();
+            input.jump = shared.world.read().unwrap().is_solid(bx, by, bz);
+        }
+    }
+    input.sprint = st.sprint;
+    input.sneak = st.sneak;
+
+    let moved = {
+        trace(14);
+        let world = shared.world.read().unwrap();
+        trace(15);
+        let mut state = shared.state.write().unwrap();
+        trace(16);
+        if st.flying != state.flying {
+            state.flying = st.flying;
+        }
+        let moved = physics::tick(&world, &mut state, &input);
+        moved
+    };
+
+    trace(17);
+    let state = shared.state.read().unwrap().clone();
+    trace(18);
+    st.ticks_since_send += 1;
+
+    let rotation_changed = match st.last_move_sent {
+        Some((_, yaw, pitch, _)) => (yaw - state.yaw).abs() > 1e-3 || (pitch - state.pitch).abs() > 1e-3,
+        None => true,
+    };
+    let position_changed = match st.last_move_sent {
+        Some((p, _, _, _)) => p.distance_to(state.position) > 1e-4,
+        None => true,
+    };
+    let ground_changed = match st.last_move_sent {
+        Some((_, _, _, g)) => g != state.on_ground,
+        None => true,
+    };
+
+    if moved || rotation_changed || position_changed || ground_changed || st.ticks_since_send >= 20 {
+        let packet = if position_changed {
+            sb::set_player_position_rotation(
+                state.position.x,
+                state.position.y,
+                state.position.z,
+                state.yaw,
+                state.pitch,
+                state.on_ground,
+            )
+        } else if rotation_changed {
+            sb::set_player_rotation(state.yaw, state.pitch, state.on_ground)
+        } else {
+            sb::set_player_position(state.position.x, state.position.y, state.position.z, state.on_ground)
+        };
+        trace(19);
+        let _ = conn.write_packet(packet.0, &packet.1);
+        trace(20);
+        st.last_move_sent = Some((state.position, state.yaw, state.pitch, state.on_ground));
+        st.ticks_since_send = 0;
+    }
+
+    let _ = ev_tx.send(Event::Tick {
+        tick: shared.tick.load(Ordering::SeqCst),
+    });
+}
+
+fn handle_command(
+    shared: &Arc<BotShared>,
+    conn: &mut Connection,
+    st: &mut LoopState,
+    cmd: Command,
+    ev_tx: &Sender<Event>,
+) -> bool {
+    match cmd {
+        Command::SetInput(input) => {
+            st.input = input;
+            st.goto = None;
+            let entity_id = shared.state.read().unwrap().entity_id;
+            if input.sneak != st.sneak {
+                st.sneak = input.sneak;
+                let (id, payload) =
+                    sb::player_command(entity_id, if input.sneak { 0 } else { 1 }, 0);
+                let _ = conn.write_packet(id, &payload);
+            }
+            if input.sprint != st.sprint {
+                st.sprint = input.sprint;
+                let (id, payload) =
+                    sb::player_command(entity_id, if input.sprint { 3 } else { 4 }, 0);
+                let _ = conn.write_packet(id, &payload);
+            }
+        }
+        Command::Goto { x, z, tolerance } => {
+            st.goto = Some((x, z, tolerance));
+        }
+        Command::CancelGoto => {
+            st.goto = None;
+            st.input = Input::default();
+        }
+        Command::Look { yaw, pitch } => {
+            st.input.yaw = Some(yaw);
+            st.input.pitch = Some(pitch);
+        }
+        Command::LookAt { x, y, z } => {
+            let eye = shared.state.read().unwrap().eye();
+            let target = Vec3::new(x, y, z);
+            st.input.yaw = Some(physics::yaw_to(eye, target));
+            st.input.pitch = Some(physics::pitch_to(eye, target));
+        }
+        Command::Say(msg) => {
+            let (id, payload) = sb::chat_message(&msg);
+            let _ = conn.write_packet(id, &payload);
+        }
+        Command::Perform(cmd) => {
+            let (id, payload) = sb::chat_command(&cmd);
+            let _ = conn.write_packet(id, &payload);
+        }
+        Command::BreakBlock { x, y, z } => {
+            st.sequence += 1;
+            let (id, payload) = sb::player_action(0, x, y, z, 1, st.sequence);
+            let _ = conn.write_packet(id, &payload);
+            let (id, payload) = sb::swing_arm(0);
+            let _ = conn.write_packet(id, &payload);
+            let creative = shared.state.read().unwrap().gamemode == 1;
+            if creative {
+                st.sequence += 1;
+                let (id, payload) = sb::player_action(2, x, y, z, 1, st.sequence);
+                let _ = conn.write_packet(id, &payload);
+            } else {
+                // survival: the server only accepts "finished digging" once the
+                // block's break time has really elapsed, so hold it for a while
+                st.digging = Some(((x, y, z), Instant::now(), Duration::from_millis(1200)));
+            }
+        }
+        Command::PlaceBlock { x, y, z, face } => {
+            st.sequence += 1;
+            let (id, payload) = sb::use_item_on(
+                0,
+                x,
+                y,
+                z,
+                face as i32,
+                (0.5, 0.5, 0.5),
+                false,
+                st.sequence,
+            );
+            let _ = conn.write_packet(id, &payload);
+        }
+        Command::UseItem(hand) => {
+            st.sequence += 1;
+            let (id, payload) = sb::use_item(if hand == Hand::Main { 0 } else { 1 }, st.sequence);
+            let _ = conn.write_packet(id, &payload);
+        }
+        Command::Attack { entity_id } => {
+            let (id, payload) = sb::interact(entity_id, 1, None);
+            let _ = conn.write_packet(id, &payload);
+            let (id, payload) = sb::swing_arm(0);
+            let _ = conn.write_packet(id, &payload);
+        }
+        Command::Swing(hand) => {
+            let (id, payload) = sb::swing_arm(if hand == Hand::Main { 0 } else { 1 });
+            let _ = conn.write_packet(id, &payload);
+        }
+        Command::Jump => {
+            st.input.jump = true;
+        }
+        Command::Respawn => {
+            let (id, payload) = sb::client_command(0);
+            let _ = conn.write_packet(id, &payload);
+        }
+        Command::SetSprint(v) => {
+            st.sprint = v;
+            st.input.sprint = v;
+            let entity_id = shared.state.read().unwrap().entity_id;
+            let (id, payload) = sb::player_command(entity_id, if v { 3 } else { 4 }, 0);
+            let _ = conn.write_packet(id, &payload);
+        }
+        Command::SetSneak(v) => {
+            st.sneak = v;
+            st.input.sneak = v;
+            let entity_id = shared.state.read().unwrap().entity_id;
+            let (id, payload) = sb::player_command(entity_id, if v { 0 } else { 1 }, 0);
+            let _ = conn.write_packet(id, &payload);
+        }
+        Command::SetFlying(v) => {
+            let (gamemode, can_fly) = {
+                let mut state = shared.state.write().unwrap();
+                state.flying = v;
+                (state.gamemode, state.gamemode == 1 || state.gamemode == 3)
+            };
+            if can_fly {
+                st.flying = v;
+                // `Player Command` has no flying action in 1.20.1; flight is
+                // toggled by re-sending our abilities with the flying bit.
+                let (id, payload) = sb::player_abilities(v, true, gamemode == 1, 0.05);
+                let _ = conn.write_packet(id, &payload);
+            } else {
+                st.flying = false;
+            }
+        }
+        Command::CreativeSlot { slot, item, count } => {
+            match build_creative_slot(item.trim_start_matches("minecraft:"), count) {
+                Some(payload) => {
+                    // inventory slots: hotbar is 36..=44
+                    let inventory_slot = 36 + slot.clamp(0, 8) as i16;
+                    let (id, payload2) = sb::set_creative_mode_slot(inventory_slot, &payload);
+                    let _ = conn.write_packet(id, &payload2);
+                }
+                None => {
+                    let _ = ev_tx.send(Event::Error(format!("unknown item {item}")));
+                }
+            }
+        }
+        Command::SetHeldSlot(slot) => {
+            let (id, payload) = sb::set_held_item(slot as i16);
+            let _ = conn.write_packet(id, &payload);
+            shared.state.write().unwrap().held_slot = slot;
+        }
+        Command::Raw { id, payload } => {
+            let _ = conn.write_packet(id, &payload);
+        }
+        Command::Ping => {
+            let _ = ev_tx.send(Event::Snapshot(Box::new(shared.snapshot())));
+        }
+        Command::Disconnect => {
+            conn.shutdown();
+            return false;
+        }
+    }
+    true
+}
+
+/// Build the `Slot` payload for a creative mode inventory write:
+/// `present bool, item id VarInt, count i8, nbt (TAG_End)`.
+fn build_creative_slot(item: &str, count: i8) -> Option<Vec<u8>> {
+    let item_id = Registries::get().item_id(item)?;
+    let mut w = menace_protocol::Writer::new();
+    w.bool(true).varint(item_id).i8(count).u8(0);
+    Some(w.into_inner())
+}
+
+// ---------------------------------------------------------------------------
+// packet handling
+// ---------------------------------------------------------------------------
+
+fn handle_packet(
+    shared: &Arc<BotShared>,
+    packet: Packet,
+    conn: &mut Connection,
+    ev_tx: &Sender<Event>,
+) -> Result<(), BotError> {
+    match packet {
+        Packet::JoinGame(game) => {
+            let dimension = game.dimension();
+            let mut world = shared.world.write().unwrap();
+            world.min_y = dimension.min_y;
+            world.height = dimension.height;
+            world.name = game.dimension_name.clone();
+            world.clear();
+            let mut state = shared.state.write().unwrap();
+            state.entity_id = game.entity_id;
+            state.gamemode = game.gamemode;
+            state.dimension = game.dimension_name.clone();
+            state.dimension_type = game.dimension_type.clone();
+            state.view_distance = game.view_distance;
+            // Creative does not mean "flying": the server decides, and it tells
+            // us in `Player Abilities`.  Assuming flight here made the client
+            // fly at 4.4 m/s while the server still had us walking, so every
+            // tick got corrected and the player could not move at all.
+            state.flying = false;
+        }
+        Packet::ChunkData(chunk) => {
+            let (cx, cz) = (chunk.x, chunk.z);
+            shared.world.write().unwrap().insert_chunk(&chunk);
+            shared.mark_chunk_dirty(cx, cz);
+            let _ = ev_tx.send(Event::ChunkLoaded { x: cx, z: cz });
+        }
+        Packet::UnloadChunk { x, z } => {
+            shared.world.write().unwrap().unload_chunk(x, z);
+            shared.mark_chunk_dirty(x, z);
+            shared
+                .block_changes
+                .lock()
+                .unwrap()
+                .push(BlockChange { x: x << 4, y: i32::MIN, z: z << 4, state: 0 });
+            let _ = ev_tx.send(Event::ChunkUnloaded { x, z });
+        }
+        Packet::BlockUpdate { x, y, z, state } => {
+            shared.world.write().unwrap().set_block(x, y, z, state);
+            shared.mark_chunk_dirty(x >> 4, z >> 4);
+            shared
+                .block_changes
+                .lock()
+                .unwrap()
+                .push(BlockChange { x, y, z, state });
+            let _ = ev_tx.send(Event::BlockChanged(BlockChange { x, y, z, state }));
+        }
+        Packet::SectionBlocks { updates, .. } => {
+            {
+                let mut world = shared.world.write().unwrap();
+                for (x, y, z, state) in &updates {
+                    world.set_block(*x, *y, *z, *state);
+                }
+            }
+            let mut changes = shared.block_changes.lock().unwrap();
+            for (x, y, z, state) in updates {
+                shared.mark_chunk_dirty(x >> 4, z >> 4);
+                changes.push(BlockChange { x, y, z, state });
+                let _ = ev_tx.send(Event::BlockChanged(BlockChange { x, y, z, state }));
+            }
+        }
+        Packet::PlayerPosition {
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+            teleport_id,
+            ..
+        } => {
+            {
+                let mut state = shared.state.write().unwrap();
+                state.position = Vec3::new(x, y, z);
+                state.velocity = Vec3::default();
+                state.yaw = yaw.rem_euclid(360.0);
+                state.pitch = pitch;
+                state.on_ground = false;
+                state.has_position = true;
+            }
+            let (id, payload) = sb::confirm_teleportation(teleport_id);
+            let _ = conn.write_packet(id, &payload);
+        }
+        Packet::SetHealth {
+            health,
+            food,
+            saturation,
+        } => {
+            let (died, was_alive) = {
+                let mut state = shared.state.write().unwrap();
+                let was_alive = state.alive;
+                state.health = health;
+                state.food = food;
+                state.saturation = saturation;
+                state.alive = health > 0.0;
+                (health <= 0.0, was_alive)
+            };
+            let _ = ev_tx.send(Event::HealthChanged { health, food });
+            if died && was_alive {
+                let _ = ev_tx.send(Event::Died { message: None });
+            } else if !died && !was_alive {
+                let _ = ev_tx.send(Event::Respawned);
+            }
+        }
+        Packet::Abilities { flags, .. } => {
+            // The server is authoritative about flight; `LoopState` picks the
+            // new value up on the next tick (see `tick_once`).
+            shared.state.write().unwrap().flying = flags & 0x02 != 0;
+        }
+        Packet::SetExperience { level, .. } => {
+            shared.state.write().unwrap().xp_level = level;
+        }
+        Packet::SetHeldItem(slot) => {
+            shared.state.write().unwrap().held_slot = slot;
+        }
+        Packet::SetContainerSlot {
+            slot,
+            item_id,
+            count,
+            ..
+        } => {
+            if (36..=44).contains(&slot) {
+                let index = (slot - 36) as usize;
+                let stack = ItemStack { item_id, count };
+                let mut state = shared.state.write().unwrap();
+                state.hotbar[index] = stack;
+                let _ = ev_tx.send(Event::HotbarChanged {
+                    slot: index as i8,
+                    item: stack,
+                });
+            }
+        }
+        Packet::SetCenterChunk { .. } | Packet::SetRenderDistance(_) => {}
+        Packet::SetDefaultSpawn { .. } => {}
+        Packet::GameEvent { .. } => {}
+        Packet::UpdateTime {
+            world_age,
+            time_of_day,
+        } => {
+            shared.state.write().unwrap().world_time = time_of_day;
+            let _ = ev_tx.send(Event::WorldTime {
+                age: world_age,
+                time: time_of_day,
+            });
+        }
+        Packet::Chat(message) => {
+            let seq = shared.chat_seq.fetch_add(1, Ordering::SeqCst);
+            let entry = ChatEntry {
+                seq,
+                plain: message.plain,
+                raw_json: message.raw_json,
+                sender: message.sender,
+                overlay: message.overlay,
+            };
+            {
+                let mut log = shared.chat.write().unwrap();
+                log.push_back(entry.clone());
+                while log.len() > 500 {
+                    log.pop_front();
+                }
+            }
+            let _ = ev_tx.send(Event::Chat(entry));
+        }
+        Packet::PlayerInfoUpdate(update) => {
+            let mut new_players = Vec::new();
+            let mut players = shared.players.write().unwrap();
+            for entry in update.entries {
+                let is_new = !players.contains_key(&entry.uuid);
+                let info = players.entry(entry.uuid).or_insert_with(|| PlayerInfo {
+                    uuid: entry.uuid,
+                    ..Default::default()
+                });
+                if let Some(name) = entry.name {
+                    info.name = name;
+                }
+                if let Some(gm) = entry.gamemode {
+                    info.gamemode = gm;
+                }
+                if let Some(latency) = entry.latency {
+                    info.latency = latency;
+                }
+                if entry.display_name.is_some() {
+                    info.display_name = entry.display_name;
+                }
+                if let Some(listed) = entry.listed {
+                    info.listed = listed;
+                }
+                if is_new && !info.name.is_empty() {
+                    new_players.push(info.clone());
+                }
+            }
+            drop(players);
+            for info in new_players {
+                let _ = ev_tx.send(Event::PlayerJoined(info));
+            }
+        }
+        Packet::PlayerInfoRemove(uuids) => {
+            let mut players = shared.players.write().unwrap();
+            for uuid in uuids {
+                players.remove(&uuid);
+                let _ = ev_tx.send(Event::PlayerLeft(uuid));
+            }
+        }
+        Packet::SpawnEntity(spawn) => {
+            let mut entity = Entity::new(spawn.entity_id);
+            entity.uuid = Some(spawn.uuid);
+            entity.kind = spawn.kind;
+            entity.kind_name = Registries::get()
+                .entity_type_name(spawn.kind)
+                .unwrap_or("unknown")
+                .to_string();
+            entity.position = Vec3::new(spawn.x, spawn.y, spawn.z);
+            entity.yaw = spawn.yaw;
+            entity.pitch = spawn.pitch;
+            entity.head_yaw = spawn.head_yaw;
+            entity.velocity = Vec3::new(
+                spawn.velocity.0 as f64 / 8000.0,
+                spawn.velocity.1 as f64 / 8000.0,
+                spawn.velocity.2 as f64 / 8000.0,
+            );
+            shared.entities.write().unwrap().insert(entity.id, entity);
+        }
+        Packet::SpawnPlayer(spawn) => {
+            let mut entity = Entity::new(spawn.entity_id);
+            entity.uuid = Some(spawn.uuid);
+            entity.kind_name = "player".into();
+            entity.kind = Registries::get().entity_type_id("player").unwrap_or(-1);
+            entity.position = Vec3::new(spawn.x, spawn.y, spawn.z);
+            entity.yaw = spawn.yaw;
+            entity.pitch = spawn.pitch;
+            entity.is_player = true;
+            shared.entities.write().unwrap().insert(entity.id, entity);
+        }
+        Packet::EntityPosition {
+            entity_id,
+            dx,
+            dy,
+            dz,
+            yaw,
+            pitch,
+            on_ground,
+        } => {
+            let mut entities = shared.entities.write().unwrap();
+            if let Some(e) = entities.get_mut(&entity_id) {
+                e.position.x += dx as f64 / 4096.0;
+                e.position.y += dy as f64 / 4096.0;
+                e.position.z += dz as f64 / 4096.0;
+                if let Some(yaw) = yaw {
+                    e.yaw = yaw;
+                }
+                if let Some(pitch) = pitch {
+                    e.pitch = pitch;
+                }
+                e.on_ground = on_ground;
+            }
+        }
+        Packet::TeleportEntity {
+            entity_id,
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+            on_ground,
+        } => {
+            let mut entities = shared.entities.write().unwrap();
+            if let Some(e) = entities.get_mut(&entity_id) {
+                e.position = Vec3::new(x, y, z);
+                e.yaw = yaw;
+                e.pitch = pitch;
+                e.on_ground = on_ground;
+            }
+        }
+        Packet::EntityVelocity { entity_id, velocity } => {
+            let mut entities = shared.entities.write().unwrap();
+            if let Some(e) = entities.get_mut(&entity_id) {
+                e.velocity = Vec3::new(
+                    velocity.0 as f64 / 8000.0,
+                    velocity.1 as f64 / 8000.0,
+                    velocity.2 as f64 / 8000.0,
+                );
+            }
+        }
+        Packet::RemoveEntities(ids) => {
+            let mut entities = shared.entities.write().unwrap();
+            for id in ids {
+                entities.remove(&id);
+            }
+        }
+        Packet::Respawn {
+            dimension_type,
+            dimension_name,
+            gamemode,
+            ..
+        } => {
+            {
+                let mut state = shared.state.write().unwrap();
+                state.dimension = dimension_name;
+                state.dimension_type = dimension_type;
+                state.gamemode = gamemode;
+                state.alive = true;
+                state.health = 20.0;
+            }
+            shared.world.write().unwrap().clear();
+            shared.entities.write().unwrap().clear();
+        }
+        Packet::FeatureFlags(flags) => {
+            *shared.feature_flags.write().unwrap() = flags;
+        }
+        Packet::PluginMessage { .. }
+        | Packet::BundleDelimiter
+        | Packet::Acknowledgement(_)
+        | Packet::Ping(_)
+        | Packet::ServerData { .. }
+        | Packet::OpenScreen { .. }
+        | Packet::CloseContainer(_)
+        | Packet::KeepAlive(_)
+        | Packet::Disconnect { .. }
+        | Packet::EncryptionRequest { .. }
+        | Packet::LoginSuccess { .. }
+        | Packet::SetCompression { .. }
+        | Packet::LoginPluginRequest { .. }
+        | Packet::DisconnectLogin { .. }
+        | Packet::Unknown { .. } => {}
+    }
+    Ok(())
+}
+
+fn trace_packet(state: &str, id: i32, len: usize) {
+    if std::env::var_os("MENACE_TRACE").is_some() {
+        eprintln!("[{state}] <- 0x{id:02X} ({len} bytes)");
+    }
+}
+
+struct ResolvedAddr<'a>(&'a str);
+
+impl<'a> std::net::ToSocketAddrs for ResolvedAddr<'a> {
+    type Iter = std::vec::IntoIter<std::net::SocketAddr>;
+    fn to_socket_addrs(&self) -> std::io::Result<Self::Iter> {
+        let (host, port) = split_addr(self.0);
+        std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port))
+    }
+}
+
+pub fn split_addr(addr: &str) -> (String, u16) {
+    match addr.rsplit_once(':') {
+        Some((host, port)) => match port.parse() {
+            Ok(port) => (host.to_string(), port),
+            Err(_) => (addr.to_string(), 25565),
+        },
+        None => (addr.to_string(), 25565),
+    }
+}
+
+/// Convenience: ping a server without logging in.
+pub fn ping(address: &str, protocol: ProtocolVersion) -> Result<StatusResponse, BotError> {
+    Ok(menace_protocol::status::ping(address, protocol)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_splitting() {
+        assert_eq!(split_addr("localhost:25565"), ("localhost".into(), 25565));
+        assert_eq!(split_addr("example.com"), ("example.com".into(), 25565));
+        assert_eq!(split_addr("1.2.3.4:1234"), ("1.2.3.4".into(), 1234));
+    }
+
+    #[test]
+    fn creative_slot_payload() {
+        let bytes = build_creative_slot("stone", 64).expect("stone is an item");
+        let mut r = menace_protocol::Reader::new(&bytes);
+        assert!(r.bool().unwrap());
+        assert_eq!(r.varint().unwrap(), 1); // stone
+        assert_eq!(r.i8().unwrap(), 64);
+        assert_eq!(r.u8().unwrap(), 0); // TAG_End
+        assert!(build_creative_slot("not_a_real_item", 1).is_none());
+    }
+}

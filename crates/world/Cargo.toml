@@ -1,0 +1,11 @@
+[package]
+name = "menace-world"
+description = "Block state registry, chunk storage and world queries (collision, raycasting) for Menace."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+menace-json.workspace = true
+menace-nbt.workspace = true
+menace-protocol.workspace = true

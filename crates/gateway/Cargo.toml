@@ -1,0 +1,13 @@
+[package]
+name = "menace-gateway"
+description = "Browser gateway: an HTTP + WebSocket server written from scratch that streams the bot's world to a WebGL client."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+menace-json.workspace = true
+menace-protocol.workspace = true
+menace-world.workspace = true
+menace-bot.workspace = true
+sha1.workspace = true

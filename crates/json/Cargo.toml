@@ -1,0 +1,8 @@
+[package]
+name = "menace-json"
+description = "A tiny, dependency-free JSON reader/writer used for Minecraft's chat, text components and registry dumps."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

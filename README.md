@@ -1,0 +1,196 @@
+# Menace
+
+A Minecraft Java Edition client in Rust — one binary that joins real servers,
+renders the world in a browser, and can be driven programmatically from Rust.
+
+```
+                ┌────────────────────────────── crates/menace (CLI) ──────────────────────────────┐
+                │                                                                                 │
+  Minecraft     │   crates/bot                 crates/gateway                    browser          │
+  server  ◄─────┼──► login, encryption,   ───►  HTTP + WebSocket,      ───►    WebGL2 client     │
+  (protocol     │    packet loop, physics,     streams chunks/edits,             (web/)           │
+   763)         │    world, chat, events       receives input                                    │
+                │                                                                                 │
+                └─────────────────────────────────────────────────────────────────────────────────┘
+```
+
+Almost everything is written from scratch: the packet codec (VarInt, framing,
+zlib, AES-CFB8), NBT, the chunk/palette decoder, world storage, the physics the
+client has to run locally so the server accepts your movement, the HTTP server,
+the WebSocket server, the WebGL renderer and the mesher. The only dependencies
+are `flate2` (zlib), `aes`, `rsa` and `sha1`.
+
+---
+
+## Status
+
+Works today, against a vanilla **1.20.1 (protocol 763)** server:
+
+* offline-mode login, compression, AES/CFB8 encryption handshake with RSA key exchange
+* chunk data + light + block entities, palette decoding, world storage
+* movement (walk / sprint / sneak / jump / fly), server-side position corrections
+* digging (survival break times *and* creative instant break), placing, hotbar, creative inventory
+* chat, player list, entity spawn/move, health, deaths, respawn, world time
+* a browser client: WebGL2 renderer, mouse-look, WASD, dig/place, chat, hotbar, block palette
+* a Rust library (`menace-bot`) with events and commands, plus a headless REPL in the CLI
+
+Not implemented (yet): Microsoft/Xbox authentication (offline or `online-mode=false`
+servers only), other protocol versions, block *textures* (colours are derived from
+the vanilla texture averages plus biome tints), entity models/animation, sounds,
+inventory screens beyond the hotbar, and redstone-level prediction.
+
+---
+
+## Quick start
+
+```bash
+# 1. build
+cargo build --release
+
+# 2. join a server and serve the browser client on http://localhost:8080
+cargo run --release -p menace -- --server play.example.net:25565 --username Steve
+
+# 3. open the printed URL, click "play", and use it like Minecraft
+#    (W A S D, space, shift, ctrl, mouse to look, left click dig, right click place,
+#     1-9 hotbar, T chat, F fly, Esc release the mouse)
+```
+
+Point it at your own test server, e.g. a vanilla 1.20.1 server with
+`online-mode=false`:
+
+```bash
+java -jar server.jar --nogui          # in one terminal
+cargo run -p menace -- --server 127.0.0.1:25565 --username Menace
+```
+
+Headless (no browser, REPL on stdin):
+
+```bash
+cargo run -p menace -- --headless --server 127.0.0.1:25565
+> status
+> say hello
+> goto 100 200
+> dig 12 -60 4
+> place 12 -61 4 top
+```
+
+`--help` lists every flag. `MENACE_DEBUG=1` prints a thread/lock watchdog once a
+second-ish while the client runs — useful when something looks stuck.
+
+### Browser client details
+
+* render distance is adjustable in the URL: `http://localhost:8080/?rd=6`
+  (lower it on slow GPUs; `&auto=1` skips the intro overlay, `&fov=80` changes FOV)
+* the palette strip above the hotbar fills hotbar slots with creative items —
+  click a swatch, then right-click in the world to place
+* `GET /api/status` returns a small JSON snapshot (position, chunks, ping, clients)
+
+---
+
+## Using it as a library
+
+`menace-bot` is a normal Rust library: you get a background packet loop, an
+event stream, and commands.
+
+```rust
+use menace_bot::{Bot, BotConfig, Event};
+
+let bot = Bot::connect(BotConfig {
+    address: "127.0.0.1:25565".into(),
+    username: "Menace".into(),
+    ..Default::default()
+})?;
+
+loop {
+    if let Some(Event::Chat(entry)) = bot.next_event_timeout(std::time::Duration::from_millis(250)) {
+        println!("[chat] {}", entry.plain);
+        if entry.plain.contains("come") {
+            bot.goto(100.0, -40.0);      // walks there, jumping over obstacles
+        }
+    }
+}
+```
+
+Ready-made examples (each takes `-- server username`):
+
+| example | what it shows |
+| --- | --- |
+| `cargo run -p menace-bot --example watch` | event stream: chat, joins, health, block edits, follow commands |
+| `cargo run -p menace-bot --example tunnel` | dig a 3×2 corridor, walking forward as it opens |
+| `cargo run -p menace-bot --example house` | build a hut from a blueprint using creative-mode placement |
+| `cargo run -p menace-bot --example smoke` | end-to-end self-test: join, walk, dig, place, chat, snapshot |
+| `cargo run -p menace-bot --example inspect` | dump the spawn column and chunk sections (decoder debugging) |
+
+See [`docs/library.md`](docs/library.md) for the full API tour.
+
+---
+
+## Repository layout
+
+```
+crates/json       JSON parse/serialise (chat components, status, gateway messages)
+crates/nbt        NBT decoder/encoder, including network VarInt-prefixed NBT
+crates/protocol   VarInt, packet framing, zlib, AES-CFB8, all packet structs
+crates/world      block registry (generated from the vanilla data generator),
+                  chunk storage, collision boxes, DDA raycast
+crates/bot        login, packet loop, physics, events, the Bot API
+crates/gateway    HTTP server, WebSocket server, world streaming to browsers
+crates/menace     the CLI (browser UI or headless REPL)
+web/              the browser client: HTML, CSS, WebGL2 renderer + mesher
+tools/            data generators (block registry, packet ids) and their inputs
+assets/           generated block/packet data that the crates embed
+docs/             protocol notes, architecture, library guide
+```
+
+## Tests
+
+```bash
+cargo test --workspace          # unit tests + doc tests, no server needed
+cargo run -p menace-protocol --example ping -- 127.0.0.1:25565   # server list ping
+cargo run -p menace-bot --example smoke -- 127.0.0.1:25565       # full client smoke test
+```
+
+The smoke test joins a real server, waits for the spawn chunk, walks, digs a
+block, places one, sends a chat message and waits for the echo, then prints a
+snapshot. It is written to be safe to re-run against the same world.
+
+## Screenshot
+
+![the browser client](docs/screenshot.png)
+
+*The WebGL2 client on a vanilla 1.20.1 world: terrain, trees, water and sky, with
+the HUD, hotbar and creative block strip. Captured through software GL
+(`swiftshader`) on a 2-core box, which is why the frame counter reads 17; the
+same scene is limited by the renderer, not the network or the mesher.*
+
+---
+
+## How it works (short version)
+
+* **Login**: handshake → status/login → (set compression) → (encryption request:
+  RSA-encrypt the shared secret, AES-128-CFB8 from then on) → login success →
+  configuration-less 1.20.1 play state. Every byte of every packet is encrypted
+  from the server's encryption response onwards.
+* **World**: `Chunk Data and Update Light` is decoded into sections with
+  paletted containers; the bot keeps an authoritative copy of every chunk it has
+  been sent, because movement and collision are validated server-side and a
+  client that disagrees gets corrected.
+* **Physics**: 20 ticks/s of vanilla-ish movement (gravity 0.08, drag 0.98,
+  walk 0.1 / sprint 0.13 per tick, 0.6×1.8 hitbox) with swept AABB collision
+  against the local world, plus the "don't move until the chunk you stand in has
+  arrived" rule. Break times are held the way vanilla expects, otherwise the
+  server silently rejects `Finish digging`.
+* **Browser**: the gateway keeps one source of truth (the bot's world) and
+  streams *deltas* — new chunks, block edits, chat, player/entity snapshots —
+  over a single WebSocket. The page turns chunks into meshes (culled faces,
+  baked per-face shading, per-texel procedural grain), and sends input back as
+  JSON, which the bot applies as commands. See `docs/architecture.md` for the
+  wire format.
+
+Deeper notes: [`docs/protocol.md`](docs/protocol.md),
+[`docs/architecture.md`](docs/architecture.md),
+[`docs/library.md`](docs/library.md).
+
+## License
+
+MIT OR Apache-2.0. Not affiliated with Mojang or Microsoft.

@@ -1,0 +1,294 @@
+//! The wire format between the Rust gateway and the browser client.
+//!
+//! Binary for bulk data (block table, chunks, block edits) and JSON for
+//! low-volume state (player, entities, chat).  Everything is little endian,
+//! matching what `DataView` does natively in JavaScript.
+//!
+//! ```text
+//!   server -> browser
+//!     0x10  block table   [names][states][colours]  (sent once per connection)
+//!     0x01  chunk         cx, cz, sections…
+//!     0x02  block edits   (x, y, z, state)*
+//!     0x03  unload chunk  cx, cz
+//!   browser -> server
+//!     text frames, one JSON object per message
+//! ```
+
+use menace_bot::{Entity, PlayerState, Vec3};
+use menace_json::Json;
+use menace_world::{BlockTable, World};
+
+pub const MSG_BLOCK_TABLE: u8 = 0x10;
+pub const MSG_CHUNK: u8 = 0x01;
+pub const MSG_BLOCKS: u8 = 0x02;
+pub const MSG_UNLOAD: u8 = 0x03;
+
+/// Encode the block registry once: names, per-state shape/flags, colours.
+pub fn encode_block_table() -> Vec<u8> {
+    let table = BlockTable::get();
+    let names = table.all_names();
+    let mut out = Vec::with_capacity(24 + names.len() * 20 + table.len() * 4);
+
+    out.push(MSG_BLOCK_TABLE);
+    out.extend_from_slice(&(names.len() as u16).to_le_bytes());
+    for name in names {
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+    }
+
+    // per state: name id (u16), shape (u8), flags (u8), packed props (u16)
+    // props bits: 0-2 facing, 3 top half, 4-5 axis, 6-9 level
+    out.extend_from_slice(&(table.len() as u32).to_le_bytes());
+    for id in 0..table.len() as u16 {
+        let state = table.state(id);
+        out.extend_from_slice(&state.name_id.to_le_bytes());
+        out.push(state.shape as u8);
+        out.push(state.flags);
+        out.extend_from_slice(&state.props.to_le_bytes());
+    }
+
+    // per name: rgb + tint flag
+    for id in 0..names.len() {
+        let color = table.color_of_name(&names[id]).unwrap_or([128, 128, 128, 0]);
+        out.extend_from_slice(&color);
+    }
+    out
+}
+
+/// Encode one chunk: x, z, then each non-empty section with a packed palette.
+pub fn encode_chunk(world: &World, x: i32, z: i32) -> Option<Vec<u8>> {
+    let chunk = world.chunks.get(&(x, z))?;
+    let mut out = Vec::with_capacity(4096);
+    out.push(MSG_CHUNK);
+    out.extend_from_slice(&x.to_le_bytes());
+    out.extend_from_slice(&z.to_le_bytes());
+
+    let non_empty: Vec<(usize, &menace_world::Section)> = chunk
+        .sections
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.is_empty())
+        .collect();
+    out.push(non_empty.len().min(255) as u8);
+
+    for (index, section) in non_empty.iter().take(255) {
+        let y = ((world.min_y / 16) + *index as i32) as i8;
+        out.push(y as u8);
+
+        let palette = section.palette();
+        out.extend_from_slice(&(palette.len() as u16).to_le_bytes());
+        for entry in palette {
+            out.extend_from_slice(&entry.to_le_bytes());
+        }
+
+        let bits = if palette.len() <= 1 {
+            0
+        } else {
+            let mut b = 1u8;
+            while (1usize << b) < palette.len() {
+                b += 1;
+            }
+            b.max(1)
+        };
+        out.push(bits);
+        if bits == 0 {
+            continue;
+        }
+        // pack 4096 indices into u32 words, entries never spanning a word
+        let per_word = 32 / bits as usize;
+        let words = 4096usize.div_ceil(per_word);
+        out.extend_from_slice(&(words as u16).to_le_bytes());
+        let mut words_buf = vec![0u32; words];
+        for i in 0..4096usize {
+            let value = section.get_index(i) as u32;
+            let index = palette.iter().position(|&p| p == value as u16).unwrap_or(0) as u32;
+            let w = i / per_word;
+            let shift = (i % per_word) * bits as usize;
+            words_buf[w] |= index << shift;
+        }
+        for word in words_buf {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    Some(out)
+}
+
+pub fn encode_blocks(changes: &[menace_bot::BlockChange]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + changes.len() * 11);
+    out.push(MSG_BLOCKS);
+    out.extend_from_slice(&(changes.len() as u32).to_le_bytes());
+    for change in changes {
+        out.extend_from_slice(&change.x.to_le_bytes());
+        out.extend_from_slice(&(change.y as i16).to_le_bytes());
+        out.extend_from_slice(&change.z.to_le_bytes());
+        out.extend_from_slice(&change.state.to_le_bytes());
+    }
+    out
+}
+
+pub fn encode_unload(x: i32, z: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9);
+    out.push(MSG_UNLOAD);
+    out.extend_from_slice(&x.to_le_bytes());
+    out.extend_from_slice(&z.to_le_bytes());
+    out
+}
+
+fn vec3_json(v: Vec3) -> Json {
+    Json::Array(vec![
+        Json::Float(round(v.x, 3)),
+        Json::Float(round(v.y, 3)),
+        Json::Float(round(v.z, 3)),
+    ])
+}
+
+fn round(v: f64, places: u32) -> f64 {
+    let m = 10f64.powi(places as i32);
+    (v * m).round() / m
+}
+
+/// Player + entities + world metadata, as JSON.
+pub fn encode_state(
+    player: &PlayerState,
+    entities: &[Entity],
+    entity_limit: usize,
+    tick: u64,
+    latency: i32,
+    connected: bool,
+) -> String {
+    let mut root = Json::obj()
+        .with("t", "state")
+        .with("tick", tick as i64)
+        .with("connected", connected)
+        .with("ping", latency as i64)
+        .with(
+            "player",
+            Json::obj()
+                .with("pos", vec3_json(player.position))
+                .with("eye", vec3_json(player.eye()))
+                .with("yaw", player.yaw as f64)
+                .with("pitch", player.pitch as f64)
+                .with("on_ground", player.on_ground)
+                .with("health", player.health as f64)
+                .with("food", player.food as i64)
+                .with("gamemode", player.gamemode as i64)
+                .with("flying", player.flying)
+                .with("sneaking", player.sneaking)
+                .with("sprinting", player.sprinting)
+                .with("entity_id", player.entity_id as i64)
+                .with("held_slot", player.held_slot as i64)
+                .with("dimension", player.dimension.clone())
+                .with("time", player.world_time)
+                .with(
+                    "hotbar",
+                    Json::Array(
+                        player
+                            .hotbar
+                            .iter()
+                            .map(|s| {
+                                Json::obj()
+                                    .with("id", s.item_id as i64)
+                                    .with("count", s.count as i64)
+                            })
+                            .collect(),
+                    ),
+                ),
+        );
+
+    let mut list = Vec::new();
+    for entity in entities.iter().take(entity_limit) {
+        list.push(
+            Json::obj()
+                .with("id", entity.id as i64)
+                .with("kind", entity.kind_name.clone())
+                .with("pos", vec3_json(entity.position))
+                .with("yaw", entity.yaw as f64)
+                .with("pitch", entity.pitch as f64)
+                .with("player", entity.is_player),
+        );
+    }
+    root = root.with("entities", Json::Array(list));
+    root.to_string()
+}
+
+pub fn encode_hello(
+    username: &str,
+    server: &str,
+    dimension: &str,
+    min_y: i32,
+    height: i32,
+    version: &str,
+) -> String {
+    Json::obj()
+        .with("t", "hello")
+        .with("username", username.to_string())
+        .with("server", server.to_string())
+        .with("dimension", dimension.to_string())
+        .with("min_y", min_y as i64)
+        .with("height", height as i64)
+        .with("version", version.to_string())
+        .to_string()
+}
+
+pub fn encode_chat(seq: u64, plain: &str, raw: &str, overlay: bool) -> String {
+    let mut msg = Json::obj()
+        .with("t", "chat")
+        .with("seq", seq as i64)
+        .with("text", plain.to_string())
+        .with("overlay", overlay);
+    if let Ok(json) = Json::parse(raw) {
+        msg = msg.with("component", json);
+    }
+    msg.to_string()
+}
+
+pub fn encode_event(kind: &str, detail: &str) -> String {
+    Json::obj()
+        .with("t", "event")
+        .with("kind", kind.to_string())
+        .with("detail", detail.to_string())
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_table_roundtrip_sizes() {
+        let bytes = encode_block_table();
+        assert_eq!(bytes[0], MSG_BLOCK_TABLE);
+        let names = u16::from_le_bytes([bytes[1], bytes[2]]) as usize;
+        assert!(names > 900, "got {names} names");
+        assert!(bytes.len() > 100_000, "table payload looks too small");
+    }
+
+    #[test]
+    fn chunk_encoding_has_the_expected_shape() {
+        let mut world = World::new(-64, 384);
+        world.ensure_chunk(0, 0);
+        let stone = BlockTable::get().state_id("stone").unwrap();
+        for x in 0..16 {
+            for z in 0..16 {
+                world.set_block(x, 0, z, stone);
+            }
+        }
+        let bytes = encode_chunk(&world, 0, 0).expect("chunk exists");
+        assert_eq!(bytes[0], MSG_CHUNK);
+        assert_eq!(&bytes[1..5], &0i32.to_le_bytes());
+        let sections = bytes[9];
+        assert_eq!(sections, 1, "only one section has blocks");
+        // section y is absolute (min_y/16 + index), i.e. 0 for the block at y=0
+        assert_eq!(bytes[10] as i8, 0);
+        assert!(encode_chunk(&world, 9, 9).is_none());
+    }
+
+    #[test]
+    fn state_json_is_valid_json() {
+        let player = PlayerState::default();
+        let json = encode_state(&player, &[], 32, 7, 12, true);
+        let parsed = Json::parse(&json).expect("valid json");
+        assert_eq!(parsed.get("t").and_then(|v| v.as_str()), Some("state"));
+        assert_eq!(parsed.path("player.health").and_then(|v| v.as_f64()), Some(20.0));
+    }
+}

@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Menace — Minecraft client</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<canvas id="gl"></canvas>
+
+<div id="hud">
+  <div id="crosshair"></div>
+
+  <div id="topright">
+    <div id="serverinfo">connecting…</div>
+    <div id="debug"></div>
+  </div>
+
+  <div id="chatlog"></div>
+
+  <input id="chatinput" type="text" autocomplete="off" spellcheck="false"
+         placeholder="say something, or /command" hidden>
+
+  <div id="bottom">
+    <div id="palette"></div>
+    <div id="hotbar"></div>
+  </div>
+</div>
+
+<div id="overlay">
+  <div class="panel">
+    <h1>MENACE</h1>
+    <p class="sub">a Minecraft Java Edition client in Rust</p>
+    <div id="status">waiting for the gateway…</div>
+    <div id="error" hidden></div>
+    <ul class="keys">
+      <li><b>W A S D</b> move</li>
+      <li><b>Space</b> jump &middot; <b>Shift</b> sneak &middot; <b>Ctrl</b> sprint</li>
+      <li><b>Mouse</b> look &middot; <b>Left click</b> dig &middot; <b>Right click</b> place</li>
+      <li><b>1–9</b> hotbar &middot; <b>T</b> chat &middot; <b>F</b> fly &middot; <b>Esc</b> release mouse</li>
+    </ul>
+    <button id="play">Click to play</button>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

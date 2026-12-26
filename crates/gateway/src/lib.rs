@@ -1,0 +1,606 @@
+//! `menace-gateway` — the browser half of the client.
+//!
+//! Serves the bundled WebGL client over HTTP and streams the bot's world to it
+//! over a WebSocket, then feeds the browser's input back into the bot as
+//! [`Command`]s.  HTTP and WebSocket are implemented from scratch (see
+//! [`http`] and [`ws`]), so this crate adds no dependencies beyond SHA-1 for
+//! the handshake.
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//! use menace_bot::{Bot, BotConfig};
+//! use menace_gateway::Gateway;
+//!
+//! let bot = Arc::new(Bot::connect(BotConfig::default())?);
+//! let gateway = Gateway::start("0.0.0.0:8080", Arc::clone(&bot))?;
+//! println!("play at {}", gateway.url());
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+
+pub mod http;
+pub mod proto;
+pub mod ws;
+
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use menace_bot::{Bot, Command, Face, Input};
+use menace_json::Json;
+
+use http::{HttpServer, Request, Response};
+
+const INDEX_HTML: &str = include_str!("../../../web/index.html");
+const APP_JS: &str = include_str!("../../../web/app.js");
+const STYLE_CSS: &str = include_str!("../../../web/style.css");
+
+/// Web assets live in `web/` at the repo root.  Release builds embed them (the
+/// binary is then self-contained); debug builds prefer the files on disk so the
+/// browser client can be edited without recompiling the gateway.
+fn asset(name: &str, embedded: &'static str) -> &'static str {
+    if cfg!(debug_assertions) {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/");
+        if let Ok(text) = std::fs::read_to_string(format!("{path}{name}")) {
+            return Box::leak(text.into_boxed_str());
+        }
+    }
+    embedded
+}
+
+/// How often the gateway pushes world deltas / state to browsers.
+const PUMP_INTERVAL: Duration = Duration::from_millis(20);
+/// How often the player/entity snapshot is sent.
+const STATE_INTERVAL: Duration = Duration::from_millis(80);
+/// Upper bound on entities sent to a browser per snapshot.
+const ENTITY_LIMIT: usize = 64;
+
+#[derive(Clone, Debug)]
+pub enum Outgoing {
+    Text(String),
+    Binary(Vec<u8>),
+    Close,
+}
+
+struct Client {
+    id: u64,
+    tx: Sender<Outgoing>,
+    needs_full_sync: bool,
+}
+
+pub struct Gateway {
+    port: u16,
+    clients: Arc<Mutex<Vec<Client>>>,
+    shutdown: Arc<AtomicBool>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Gateway {
+    pub fn start(addr: &str, bot: Arc<Bot>) -> std::io::Result<Gateway> {
+        let server = HttpServer::bind(addr)?;
+        let port = server.port;
+        let clients: Arc<Mutex<Vec<Client>>> = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = server.shutdown_flag();
+        let next_id = Arc::new(AtomicU64::new(1));
+
+        // ---- HTTP threads (static files, status, websocket upgrade)
+        let handler = {
+            let bot = Arc::clone(&bot);
+            let clients = Arc::clone(&clients);
+            let next_id = Arc::clone(&next_id);
+            let shutdown = Arc::clone(&shutdown);
+            move |stream: TcpStream, request: Request| {
+                handle_http(stream, &request, &bot, &clients, &next_id, &shutdown);
+            }
+        };
+        let http_thread = std::thread::Builder::new()
+            .name("menace-http".into())
+            .spawn(move || server.run(handler))
+            .map_err(std::io::Error::other)?;
+
+        // ---- pump thread: world deltas + state for every browser
+        let pump_thread = {
+            let bot = Arc::clone(&bot);
+            let clients = Arc::clone(&clients);
+            let shutdown = Arc::clone(&shutdown);
+            std::thread::Builder::new()
+                .name("menace-pump".into())
+                .spawn(move || pump_loop(bot, clients, shutdown))
+                .map_err(std::io::Error::other)?
+        };
+
+        // ---- optional watchdog: `MENACE_DEBUG=1` prints who is stuck
+        if std::env::var_os("MENACE_DEBUG").is_some() {
+            let bot = Arc::clone(&bot);
+            let clients = Arc::clone(&clients);
+            let shutdown = Arc::clone(&shutdown);
+            let _ = std::thread::Builder::new()
+                .name("menace-watchdog".into())
+                .spawn(move || {
+                    let mut last_loop = 0u64;
+                    let mut last_pump = 0u64;
+                    while !shutdown.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_secs(3));
+                        let shared = bot.shared();
+                        let loop_now = menace_bot::bot::LOOP_HEARTBEAT.load(Ordering::Relaxed);
+                        let pump_now = PUMP_HEARTBEAT.load(Ordering::Relaxed);
+                        let state_free = shared.state.try_read().is_ok();
+                        let state_wfree = shared.state.try_write().is_ok();
+                        let world_free = shared.world.try_read().is_ok();
+                        let clients_free = clients.try_lock().is_ok();
+                        eprintln!(
+                            "[watchdog] loop {loop_now} (+{}) stage {} trace {} | pump {pump_now} (+{}) trace {} | state read:{} write:{} world:{} clients:{} | chunks {}",
+                            loop_now - last_loop,
+                            menace_bot::bot::LOOP_STAGE.load(Ordering::Relaxed),
+                            menace_bot::bot::LOCK_TRACE.load(Ordering::Relaxed),
+                            PUMP_TRACE.load(Ordering::Relaxed),
+                            pump_now - last_pump,
+                            if state_free { "free" } else { "BUSY" },
+                            if state_wfree { "free" } else { "BUSY" },
+                            if world_free { "free" } else { "BUSY" },
+                            if clients_free { "free" } else { "BUSY" },
+                            bot.world().chunk_count(),
+                        );
+                        last_loop = loop_now;
+                        last_pump = pump_now;
+                    }
+                });
+        }
+
+        Ok(Gateway {
+            port,
+            clients,
+            shutdown,
+            threads: Mutex::new(vec![http_thread, pump_thread]),
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn client_count(&self) -> usize {
+        self.clients.lock().unwrap().len()
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://localhost:{}", self.port)
+    }
+
+    pub fn stop(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        {
+            let mut clients = self.clients.lock().unwrap();
+            for client in clients.iter() {
+                let _ = client.tx.send(Outgoing::Close);
+            }
+            clients.clear();
+        }
+        for thread in self.threads.lock().unwrap().drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+}
+
+fn handle_http(
+    mut stream: TcpStream,
+    request: &Request,
+    bot: &Arc<Bot>,
+    clients: &Arc<Mutex<Vec<Client>>>,
+    next_id: &Arc<AtomicU64>,
+    shutdown: &Arc<AtomicBool>,
+) {
+    match request.path.as_str() {
+        "/" | "/index.html" => {
+            let _ = http::write_response(
+                &mut stream,
+                &Response::ok("text/html; charset=utf-8", asset("index.html", INDEX_HTML)),
+            );
+        }
+        "/app.js" => {
+            let _ = http::write_response(
+                &mut stream,
+                &Response::ok(
+                    "application/javascript; charset=utf-8",
+                    asset("app.js", APP_JS),
+                ),
+            );
+        }
+        "/style.css" => {
+            let _ = http::write_response(
+                &mut stream,
+                &Response::ok("text/css; charset=utf-8", asset("style.css", STYLE_CSS)),
+            );
+        }
+        "/api/status" => {
+            let state = bot.state();
+            let body = Json::obj()
+                .with("username", state.username.clone())
+                .with("connected", bot.is_connected())
+                .with("gamemode", state.gamemode as i64)
+                .with("dimension", state.dimension.clone())
+                .with(
+                    "position",
+                    Json::Array(vec![
+                        Json::Float(state.position.x),
+                        Json::Float(state.position.y),
+                        Json::Float(state.position.z),
+                    ]),
+                )
+                .with("chunks", bot.world().chunk_count() as i64)
+                .with("tick", bot.tick() as i64)
+                .with("clients", clients.lock().unwrap().len() as i64)
+                .with("version", "1.20.1")
+                .to_string();
+            let _ = http::write_response(&mut stream, &Response::json(body));
+        }
+        "/ws" => {
+            if !request.wants_websocket() {
+                let _ = http::write_response(
+                    &mut stream,
+                    &Response::text(426, "this endpoint needs a WebSocket upgrade"),
+                );
+                return;
+            }
+            let id = next_id.fetch_add(1, Ordering::SeqCst);
+            spawn_client(
+                stream,
+                request,
+                id,
+                Arc::clone(bot),
+                Arc::clone(clients),
+                Arc::clone(shutdown),
+            );
+        }
+        _ => {
+            let _ = http::write_response(&mut stream, &Response::not_found());
+        }
+    }
+}
+
+fn spawn_client(
+    stream: TcpStream,
+    request: &Request,
+    id: u64,
+    bot: Arc<Bot>,
+    clients: Arc<Mutex<Vec<Client>>>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut socket = match ws::WebSocket::accept(stream, request) {
+        Ok(socket) => socket,
+        Err(_) => return,
+    };
+
+    let mut write_socket = match socket.try_clone() {
+        Ok(socket) => socket,
+        Err(_) => return,
+    };
+
+    let (tx, rx) = channel::<Outgoing>();
+    clients.lock().unwrap().push(Client {
+        id,
+        tx,
+        needs_full_sync: true,
+    });
+
+    // ---- writer thread: the only place that touches the socket for writes
+    let writer = {
+        std::thread::Builder::new()
+            .name(format!("menace-ws-{id}"))
+            .spawn(move || {
+                while let Ok(message) = rx.recv() {
+                    let result = match message {
+                        Outgoing::Text(text) => write_socket.send_text(&text),
+                        Outgoing::Binary(data) => write_socket.send_binary(&data),
+                        Outgoing::Close => {
+                            let _ = write_socket.send_close(1000, "bye");
+                            break;
+                        }
+                    };
+                    if result.is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()
+    };
+
+    // ---- read loop on this thread
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        match socket.read_message() {
+            Ok(Some(message)) => {
+                if let Some(text) = message.as_str() {
+                    handle_client_message(&bot, text);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+
+    {
+        let mut list = clients.lock().unwrap();
+        list.retain(|c| c.id != id);
+    }
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
+}
+
+/// Commands coming from the browser, as JSON.
+fn handle_client_message(bot: &Arc<Bot>, text: &str) {
+    let json = match Json::parse(text) {
+        Ok(json) => json,
+        Err(_) => return,
+    };
+    let kind = json.get("t").and_then(|v| v.as_str()).unwrap_or("");
+    let num = |name: &str| json.get(name).and_then(|v| v.as_f64());
+    let int = |name: &str| json.get(name).and_then(|v| v.as_i64());
+
+    match kind {
+        "input" => {
+            bot.set_input(Input {
+                forward: num("forward").unwrap_or(0.0) as f32,
+                strafe: num("strafe").unwrap_or(0.0) as f32,
+                jump: json.get("jump").and_then(|v| v.as_bool()).unwrap_or(false),
+                sneak: json.get("sneak").and_then(|v| v.as_bool()).unwrap_or(false),
+                sprint: json.get("sprint").and_then(|v| v.as_bool()).unwrap_or(false),
+                yaw: num("yaw").map(|v| v as f32),
+                pitch: num("pitch").map(|v| v as f32),
+            });
+        }
+        "chat" => {
+            // `message` is what the bundled client sends; `text` is accepted too
+            // so scripts do not have to guess.
+            let message = json
+                .get("message")
+                .and_then(|v| v.as_str())
+                .or_else(|| json.get("text").and_then(|v| v.as_str()));
+            if let Some(message) = message {
+                if let Some(command) = message.strip_prefix('/') {
+                    bot.perform(command);
+                } else {
+                    bot.say(message);
+                }
+            }
+        }
+        "break" => {
+            if let (Some(x), Some(y), Some(z)) = (int("x"), int("y"), int("z")) {
+                bot.break_block(x as i32, y as i32, z as i32);
+            }
+        }
+        "place" => {
+            if let (Some(x), Some(y), Some(z)) = (int("x"), int("y"), int("z")) {
+                let face = Face::from_u8(int("face").unwrap_or(1) as u8);
+                bot.place_block(x as i32, y as i32, z as i32, face);
+            }
+        }
+        "attack" => {
+            if let Some(id) = int("id") {
+                bot.attack(id as i32);
+            }
+        }
+        "goto" => {
+            if let (Some(x), Some(z)) = (num("x"), num("z")) {
+                bot.goto(x, z);
+            }
+        }
+        "look" => {
+            if let (Some(yaw), Some(pitch)) = (num("yaw"), num("pitch")) {
+                bot.look(yaw as f32, pitch as f32);
+            }
+        }
+        "slot" => {
+            if let Some(slot) = int("slot") {
+                bot.set_held_slot(slot as i8);
+            }
+        }
+        "give" => {
+            let item = json.get("item").and_then(|v| v.as_str()).unwrap_or("stone");
+            let slot = int("slot").unwrap_or(0) as i8;
+            bot.creative_slot(slot, item, 64);
+        }
+        "respawn" => bot.respawn(),
+        "fly" => {
+            let flying = json.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            bot.set_flying(flying);
+        }
+        "jump" => bot.jump(),
+        "jump_boost" => {
+            bot.send(Command::SetInput(Input {
+                jump: true,
+                ..Default::default()
+            }));
+        }
+        "disconnect" => bot.disconnect(),
+        "goto_spawn" => {
+            bot.send(Command::Goto {
+                x: 0.0,
+                z: 0.0,
+                tolerance: 1.0,
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Bumped every pump iteration so the watchdog can see a stall.
+static PUMP_HEARTBEAT: AtomicU64 = AtomicU64::new(0);
+/// Where the pump thread currently is (diagnostics only).
+static PUMP_TRACE: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn ptrace(code: u64) {
+    PUMP_TRACE.store(code, Ordering::Relaxed);
+}
+
+/// The world streaming loop.
+fn pump_loop(bot: Arc<Bot>, clients: Arc<Mutex<Vec<Client>>>, shutdown: Arc<AtomicBool>) {
+    let block_table = proto::encode_block_table();
+    let mut last_state = Instant::now() - STATE_INTERVAL;
+    let mut last_chat_seq = 0u64;
+
+    while !shutdown.load(Ordering::SeqCst) {
+        let start = Instant::now();
+        PUMP_HEARTBEAT.fetch_add(1, Ordering::Relaxed);
+
+        // --- clients that just connected get the whole world first
+        let needs_full: Vec<u64> = {
+            let mut list = clients.lock().unwrap();
+            let mut ids = Vec::new();
+            for client in list.iter_mut() {
+                if client.needs_full_sync {
+                    client.needs_full_sync = false;
+                    ids.push(client.id);
+                }
+            }
+            ids
+        };
+        if !needs_full.is_empty() {
+            ptrace(1);
+            let state = bot.state();
+            ptrace(2);
+            let world = bot.world();
+            let hello = proto::encode_hello(
+                &state.username,
+                &bot.config().address,
+                &state.dimension,
+                world.min_y,
+                world.height,
+                "1.20.1",
+            );
+            ptrace(3);
+            let chunks: Vec<(i32, i32)> = world.chunks.keys().copied().collect();
+            let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(chunks.len());
+            for (cx, cz) in chunks {
+                if let Some(bytes) = proto::encode_chunk(&world, cx, cz) {
+                    payloads.push(bytes);
+                }
+            }
+            drop(world);
+            ptrace(4);
+
+            let list = clients.lock().unwrap();
+            ptrace(5);
+            for client in list.iter().filter(|c| needs_full.contains(&c.id)) {
+                let _ = client.tx.send(Outgoing::Text(hello.clone()));
+                let _ = client.tx.send(Outgoing::Binary(block_table.clone()));
+                for payload in &payloads {
+                    let _ = client.tx.send(Outgoing::Binary(payload.clone()));
+                }
+            }
+        }
+
+        // --- world deltas
+        ptrace(6);
+        let dirty = bot.shared().take_dirty_chunks();
+        ptrace(7);
+        if !dirty.is_empty() {
+            let world = bot.world();
+            let mut messages = Vec::new();
+            for (x, z) in dirty {
+                if world.chunks.contains_key(&(x, z)) {
+                    if let Some(bytes) = proto::encode_chunk(&world, x, z) {
+                        messages.push(Outgoing::Binary(bytes));
+                    }
+                } else {
+                    messages.push(Outgoing::Binary(proto::encode_unload(x, z)));
+                }
+            }
+            drop(world);
+            let list = clients.lock().unwrap();
+            for client in list.iter() {
+                for message in &messages {
+                    let _ = client.tx.send(message.clone());
+                }
+            }
+        }
+
+        ptrace(8);
+        let changes = bot.shared().take_block_changes();
+        ptrace(9);
+        if !changes.is_empty() {
+            let message = Outgoing::Binary(proto::encode_blocks(&changes));
+            let list = clients.lock().unwrap();
+            for client in list.iter() {
+                let _ = client.tx.send(message.clone());
+            }
+        }
+
+        // --- chat
+        let chats: Vec<Outgoing> = {
+            ptrace(10);
+            let log = bot.shared().chat.read().unwrap();
+            ptrace(11);
+            let mut messages = Vec::new();
+            let since = last_chat_seq;
+            for entry in log.iter().filter(|entry| entry.seq >= since) {
+                last_chat_seq = entry.seq + 1;
+                messages.push(Outgoing::Text(proto::encode_chat(
+                    entry.seq,
+                    &entry.plain,
+                    &entry.raw_json,
+                    entry.overlay,
+                )));
+            }
+            messages
+        };
+        if !chats.is_empty() {
+            let list = clients.lock().unwrap();
+            for client in list.iter() {
+                for message in &chats {
+                    let _ = client.tx.send(message.clone());
+                }
+            }
+        }
+
+        // --- player + entity snapshot
+        if last_state.elapsed() >= STATE_INTERVAL {
+            last_state = Instant::now();
+            ptrace(12);
+            let snapshot = bot.shared().snapshot();
+            ptrace(13);
+            let entities: Vec<_> = snapshot.entities.values().cloned().collect();
+            let json = proto::encode_state(
+                &snapshot.player,
+                &entities,
+                ENTITY_LIMIT,
+                bot.tick(),
+                bot.latency_ms(),
+                bot.is_connected(),
+            );
+            let list = clients.lock().unwrap();
+            for client in list.iter() {
+                let _ = client.tx.send(Outgoing::Text(json.clone()));
+            }
+        }
+
+        let elapsed = start.elapsed();
+        if elapsed < PUMP_INTERVAL {
+            std::thread::sleep(PUMP_INTERVAL - elapsed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outgoing_messages_are_cloneable_and_debuggable() {
+        let message = Outgoing::Text("hi".into());
+        let copy = message.clone();
+        assert!(format!("{copy:?}").contains("hi"));
+    }
+}

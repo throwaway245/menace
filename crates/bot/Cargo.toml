@@ -1,0 +1,12 @@
+[package]
+name = "menace-bot"
+description = "A programmable Minecraft Java Edition client: login, world state, physics and an event/command API."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+menace-json.workspace = true
+menace-nbt.workspace = true
+menace-protocol.workspace = true
+menace-world.workspace = true

@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/json",
+    "crates/nbt",
+    "crates/protocol",
+    "crates/world",
+    "crates/bot",
+    "crates/gateway",
+    "crates/menace",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.75"
+repository = "https://github.com/throwaway245/menace"
+
+[workspace.dependencies]
+menace-json = { path = "crates/json" }
+menace-nbt = { path = "crates/nbt" }
+menace-protocol = { path = "crates/protocol" }
+menace-world = { path = "crates/world" }
+menace-bot = { path = "crates/bot" }
+menace-gateway = { path = "crates/gateway" }
+
+# The only external crates in the whole project.  Everything that carries
+# actual protocol/game logic is implemented in this repository.
+flate2 = "1"   # zlib, needed for the post-compression packet format
+aes = "0.8"    # AES-128 block cipher; the CFB8 mode itself lives in our code
+rsa = "0.9"    # RSA PKCS#1 v1.5 encryption of the shared secret
+sha1 = "0.10"  # SHA-1 for the encryption hash and the WebSocket handshake
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "abort"

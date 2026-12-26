@@ -1,0 +1,8 @@
+[package]
+name = "menace-nbt"
+description = "From-scratch NBT (Named Binary Tag) reader/writer used by the Minecraft protocol."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

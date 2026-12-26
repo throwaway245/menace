@@ -1,0 +1,18 @@
+[package]
+name = "menace"
+description = "Menace: play Minecraft from your browser, or drive a player from Rust."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "menace"
+path = "src/main.rs"
+
+[dependencies]
+menace-json.workspace = true
+menace-nbt.workspace = true
+menace-protocol.workspace = true
+menace-world.workspace = true
+menace-bot.workspace = true
+menace-gateway.workspace = true

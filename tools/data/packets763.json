@@ -1,0 +1,1028 @@
+[
+{
+"name": "Handshake",
+"id": "0x00",
+"state": "Handshaking",
+"bound": "Server"
+},
+{
+"name": "Legacy Server List Ping",
+"id": "0xFE",
+"state": "Handshaking",
+"bound": "Server"
+},
+{
+"name": "Status Response",
+"id": "0x00",
+"state": "Status",
+"bound": "Client"
+},
+{
+"name": "Ping Response",
+"id": "0x01",
+"state": "Status",
+"bound": "Client"
+},
+{
+"name": "Status Request",
+"id": "0x00",
+"state": "Status",
+"bound": "Server"
+},
+{
+"name": "Ping Request",
+"id": "0x01",
+"state": "Status",
+"bound": "Server"
+},
+{
+"name": "Encryption Request",
+"id": "0x01",
+"state": "Login",
+"bound": "Client"
+},
+{
+"name": "Login Success",
+"id": "0x02",
+"state": "Login",
+"bound": "Client"
+},
+{
+"name": "Set Compression",
+"id": "0x03",
+"state": "Login",
+"bound": "Client"
+},
+{
+"name": "Login Plugin Request",
+"id": "0x04",
+"state": "Login",
+"bound": "Client"
+},
+{
+"name": "Login Start",
+"id": "0x00",
+"state": "Login",
+"bound": "Server"
+},
+{
+"name": "Encryption Response",
+"id": "0x01",
+"state": "Login",
+"bound": "Server"
+},
+{
+"name": "Login Plugin Response",
+"id": "0x02",
+"state": "Login",
+"bound": "Server"
+},
+{
+"name": "Bundle Delimiter",
+"id": "0x00",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Spawn Entity",
+"id": "0x01",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Spawn Experience Orb",
+"id": "0x02",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Spawn Player",
+"id": "0x03",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Entity Animation",
+"id": "0x04",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Award Statistics",
+"id": "0x05",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Acknowledge Block Change",
+"id": "0x06",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Block Destroy Stage",
+"id": "0x07",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Block Entity Data",
+"id": "0x08",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Block Action",
+"id": "0x09",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Block Update",
+"id": "0x0A",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Boss Bar",
+"id": "0x0B",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Change Difficulty",
+"id": "0x0C",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Chunk Biomes",
+"id": "0x0D",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Clear Titles",
+"id": "0x0E",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Command Suggestions Response",
+"id": "0x0F",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Commands",
+"id": "0x10",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Close Container",
+"id": "0x11",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Container Content",
+"id": "0x12",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Container Property",
+"id": "0x13",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Container Slot",
+"id": "0x14",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Cooldown",
+"id": "0x15",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Chat Suggestions",
+"id": "0x16",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Plugin Message",
+"id": "0x17",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Damage Event",
+"id": "0x18",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Delete Message",
+"id": "0x19",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Disguised Chat Message",
+"id": "0x1B",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Entity Event",
+"id": "0x1C",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Explosion",
+"id": "0x1D",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Unload Chunk",
+"id": "0x1E",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Game Event",
+"id": "0x1F",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Open Horse Screen",
+"id": "0x20",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Hurt Animation",
+"id": "0x21",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Initialize World Border",
+"id": "0x22",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Keep Alive",
+"id": "0x23",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Chunk Data and Update Light",
+"id": "0x24",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "World Event",
+"id": "0x25",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Particle",
+"id": "0x26",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Update Light",
+"id": "0x27",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Map Data",
+"id": "0x29",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Merchant Offers",
+"id": "0x2A",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Update Entity Position",
+"id": "0x2B",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Update Entity Position and Rotation",
+"id": "0x2C",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Update Entity Rotation",
+"id": "0x2D",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Move Vehicle",
+"id": "0x2E",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Open Book",
+"id": "0x2F",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Open Screen",
+"id": "0x30",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Open Sign Editor",
+"id": "0x31",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Place Ghost Recipe",
+"id": "0x33",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Player Abilities",
+"id": "0x34",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Player Chat Message",
+"id": "0x35",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "End Combat",
+"id": "0x36",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Enter Combat",
+"id": "0x37",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Combat Death",
+"id": "0x38",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Player Info Remove",
+"id": "0x39",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Player Info Update",
+"id": "0x3A",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Look At",
+"id": "0x3B",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Synchronize Player Position",
+"id": "0x3C",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Update Recipe Book",
+"id": "0x3D",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Remove Entities",
+"id": "0x3E",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Remove Entity Effect",
+"id": "0x3F",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Resource Pack",
+"id": "0x40",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Respawn",
+"id": "0x41",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Head Rotation",
+"id": "0x42",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Update Section Blocks",
+"id": "0x43",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Select Advancements Tab",
+"id": "0x44",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Server Data",
+"id": "0x45",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Action Bar Text",
+"id": "0x46",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Border Center",
+"id": "0x47",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Border Lerp Size",
+"id": "0x48",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Border Size",
+"id": "0x49",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Border Warning Delay",
+"id": "0x4A",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Border Warning Distance",
+"id": "0x4B",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Camera",
+"id": "0x4C",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Held Item",
+"id": "0x4D",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Center Chunk",
+"id": "0x4E",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Render Distance",
+"id": "0x4F",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Default Spawn Position",
+"id": "0x50",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Display Objective",
+"id": "0x51",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Entity Metadata",
+"id": "0x52",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Link Entities",
+"id": "0x53",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Entity Velocity",
+"id": "0x54",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Equipment",
+"id": "0x55",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Experience",
+"id": "0x56",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Health",
+"id": "0x57",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Update Objectives",
+"id": "0x58",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Passengers",
+"id": "0x59",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Update Teams",
+"id": "0x5A",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Update Score",
+"id": "0x5B",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Simulation Distance",
+"id": "0x5C",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Subtitle Text",
+"id": "0x5D",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Update Time",
+"id": "0x5E",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Title Text",
+"id": "0x5F",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Title Animation Times",
+"id": "0x60",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Entity Sound Effect",
+"id": "0x61",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Sound Effect",
+"id": "0x62",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Stop Sound",
+"id": "0x63",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "System Chat Message",
+"id": "0x64",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Set Tab List Header And Footer",
+"id": "0x65",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Tag Query Response",
+"id": "0x66",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Pickup Item",
+"id": "0x67",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Teleport Entity",
+"id": "0x68",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Update Advancements",
+"id": "0x69",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Update Attributes",
+"id": "0x6A",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Feature Flags",
+"id": "0x6B",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Entity Effect",
+"id": "0x6C",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Update Recipes",
+"id": "0x6D",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Update Tags",
+"id": "0x6E",
+"state": "Play",
+"bound": "Client"
+},
+{
+"name": "Confirm Teleportation",
+"id": "0x00",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Query Block Entity Tag",
+"id": "0x01",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Change Difficulty",
+"id": "0x02",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Message Acknowledgment",
+"id": "0x03",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Chat Command",
+"id": "0x04",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Chat Message",
+"id": "0x05",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Player Session",
+"id": "0x06",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Client Command",
+"id": "0x07",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Client Information",
+"id": "0x08",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Command Suggestions Request",
+"id": "0x09",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Click Container Button",
+"id": "0x0A",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Click Container",
+"id": "0x0B",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Close Container",
+"id": "0x0C",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Plugin Message",
+"id": "0x0D",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Edit Book",
+"id": "0x0E",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Query Entity Tag",
+"id": "0x0F",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Interact",
+"id": "0x10",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Jigsaw Generate",
+"id": "0x11",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Keep Alive",
+"id": "0x12",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Lock Difficulty",
+"id": "0x13",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Set Player Position",
+"id": "0x14",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Set Player Position and Rotation",
+"id": "0x15",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Set Player Rotation",
+"id": "0x16",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Set Player On Ground",
+"id": "0x17",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Move Vehicle",
+"id": "0x18",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Paddle Boat",
+"id": "0x19",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Pick Item",
+"id": "0x1A",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Place Recipe",
+"id": "0x1B",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Player Abilities",
+"id": "0x1C",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Player Action",
+"id": "0x1D",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Player Command",
+"id": "0x1E",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Player Input",
+"id": "0x1F",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Change Recipe Book Settings",
+"id": "0x21",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Set Seen Recipe",
+"id": "0x22",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Rename Item",
+"id": "0x23",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Resource Pack",
+"id": "0x24",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Seen Advancements",
+"id": "0x25",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Select Trade",
+"id": "0x26",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Set Beacon Effect",
+"id": "0x27",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Set Held Item",
+"id": "0x28",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Program Command Block",
+"id": "0x29",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Program Command Block Minecart",
+"id": "0x2A",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Set Creative Mode Slot",
+"id": "0x2B",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Program Jigsaw Block",
+"id": "0x2C",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Program Structure Block",
+"id": "0x2D",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Update Sign",
+"id": "0x2E",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Swing Arm",
+"id": "0x2F",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Teleport To Entity",
+"id": "0x30",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Use Item On",
+"id": "0x31",
+"state": "Play",
+"bound": "Server"
+},
+{
+"name": "Use Item",
+"id": "0x32",
+"state": "Play",
+"bound": "Server"
+}
+]
