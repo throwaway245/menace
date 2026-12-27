@@ -314,13 +314,49 @@ function unloadChunk(cx, cz) {
 
 let lastSortChunk = null;
 
+/// Chunks the player is standing in, which is what the mesh window is centred on.
+function playerChunk() {
+  return [Math.floor(view.eye[0] / 16), Math.floor(view.eye[2] / 16)];
+}
+
+/// Is this chunk close enough to be worth meshing?  The server keeps sending
+/// chunks it thinks we might want; meshing all of them costs both time and GPU
+/// memory, and on a software renderer that is the whole frame budget.  One
+/// chunk beyond the fog distance is meshed too, so the far edge is not a hole.
+function inMeshWindow(cx, cz) {
+  const [pcx, pcz] = playerChunk();
+  const r = view.renderDistance + 1;
+  return Math.abs(cx - pcx) <= r && Math.abs(cz - pcz) <= r;
+}
+
 /// Mesh the nearest missing chunk first: with a long queue that is the
 /// difference between seeing the world immediately and seeing it in a minute.
+/// Also called when the player crosses a chunk border, to pick up the chunks
+/// that just came into range and drop the meshes that left it.
 function sortMeshQueue() {
-  const eye = view.eye;
-  const pcx = Math.floor(eye[0] / 16), pcz = Math.floor(eye[2] / 16);
-  if (lastSortChunk === `${pcx},${pcz}`) return;
-  lastSortChunk = `${pcx},${pcz}`;
+  const [pcx, pcz] = playerChunk();
+  const key = `${pcx},${pcz}`;
+  if (lastSortChunk === key) return;
+  lastSortChunk = key;
+
+  const r = view.renderDistance + 1;
+  for (let cx = pcx - r; cx <= pcx + r; cx++) {
+    for (let cz = pcz - r; cz <= pcz + r; cz++) {
+      const k = chunkKey(cx, cz);
+      if (world.chunks.has(k) && !meshes.has(k)) queueMesh(cx, cz);
+    }
+  }
+
+  // forget meshes well outside the window: the GPU buffers are the biggest
+  // thing this client holds, and they are cheap to rebuild
+  const evict = r + 3;
+  for (const [k, mesh] of meshes) {
+    if (Math.abs(mesh.cx - pcx) > evict || Math.abs(mesh.cz - pcz) > evict) {
+      destroyMesh(mesh);
+      meshes.delete(k);
+    }
+  }
+
   world.meshQueue.sort((a, b) => {
     const acx = Math.round(a / 33554432), acz = a - acx * 33554432;
     const bcx = Math.round(b / 33554432), bcz = b - bcx * 33554432;
@@ -334,6 +370,7 @@ function queueMesh(cx, cz) {
   const k = chunkKey(cx, cz);
   if (world.queued.has(k)) return;
   if (!world.chunks.has(k)) return;
+  if (!inMeshWindow(cx, cz)) return;
   world.queued.add(k);
   world.meshQueue.push(k);
 }
@@ -1361,8 +1398,9 @@ function frame(now) {
     lastFpsAt = now;
   }
 
-  // --- drain the meshing queue, a few milliseconds per frame
-  if (world.meshQueue.length > 1) sortMeshQueue();
+  // --- keep the mesh window centred on the player, then drain the queue for a
+  // few milliseconds per frame
+  sortMeshQueue();
   const budgetEnd = performance.now() + 8;
   while (!window.__noMesh && world.meshQueue.length && performance.now() < budgetEnd) {
     const k = world.meshQueue.shift();
