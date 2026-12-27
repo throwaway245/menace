@@ -145,6 +145,7 @@ web/              the browser client: HTML, CSS, WebGL2 renderer + mesher
 tools/            data generators (block registry, packet ids) and their inputs
 assets/           generated block/packet data that the crates embed
 docs/             protocol notes, architecture, library guide
+CHANGELOG.md      release notes
 ```
 
 ## Tests
@@ -201,6 +202,20 @@ tab list — `online 1: Menace` — decoded from Player Info Update.*
 Deeper notes: [`docs/protocol.md`](docs/protocol.md),
 [`docs/architecture.md`](docs/architecture.md),
 [`docs/library.md`](docs/library.md).
+
+## Development
+
+```bash
+cargo test --workspace          # unit tests + doc tests, no server needed
+cargo build --release           # self-contained binary (assets embedded)
+```
+
+* CI (`.github/workflows/ci.yml`) builds the workspace, runs the tests and a
+  release build, and trips on any `unsafe` (the codebase is `#![forbid(unsafe_code)]`).
+* `CHANGELOG.md` tracks user-facing changes; version is workspace-wide (`0.2.0`).
+* `#![forbid(unsafe_code)]` is set in every crate.  Keep it that way.
+* `MENACE_DEBUG=1` prints a watchdog once a second while a bot runs; `MENACE_TRACE=1`
+  prints the packet stage of the loop.
 
 ## License
 

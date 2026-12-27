@@ -174,11 +174,12 @@ impl BotShared {
         let player = self.state.read().unwrap().clone();
         let entities = self.entities.read().unwrap().clone();
         let players = self.players.read().unwrap().clone();
+        let world_time = player.world_time;
         Snapshot {
             player,
             entities,
             players,
-            world_time: 0,
+            world_time,
         }
     }
 
@@ -214,14 +215,18 @@ impl Bot {
     /// Connect, log in, wait for `Join Game`, then start the tick thread.
     pub fn connect(config: BotConfig) -> Result<Bot, BotError> {
         let shared = BotShared::new(config.protocol);
-        // measure the round trip up front: the play state has no ping packet we
-        // may initiate, so this is the honest number we can report
-        if let Ok(info_ping) = menace_protocol::status::ping_with_timeout(
+        // Measure the server-list round trip up front.  The play state has no
+        // ping the client may initiate, so this is the honest latency number we
+        // can report until the first KeepAlive/pong.
+        let measured_latency = menace_protocol::status::ping_with_timeout(
             &config.address,
             config.protocol,
             Duration::from_secs(5),
-        ) {
-            let _ = info_ping;
+        )
+        .ok()
+        .and_then(|ping| ping.latency_ms);
+        if let Some(ms) = measured_latency {
+            shared.latency.store(ms as i32, Ordering::SeqCst);
         }
         let mut conn = Connection::connect(
             ResolvedAddr(&config.address),
@@ -310,27 +315,12 @@ impl Bot {
             let packet = play_packet(packet_id, data, 24)?;
             match packet {
                 Packet::JoinGame(game) => {
-                    let dimension = game.dimension();
-                    {
-                        let mut world = shared.world.write().unwrap();
-                        world.min_y = dimension.min_y;
-                        world.height = dimension.height;
-                        world.name = game.dimension_name.clone();
-                        world.clear();
-                    }
-                    {
-                        let mut st = shared.state.write().unwrap();
-                        st.entity_id = game.entity_id;
-                        st.gamemode = game.gamemode;
-                        st.dimension = game.dimension_name.clone();
-                        st.dimension_type = game.dimension_type.clone();
-                        st.view_distance = game.view_distance;
-                        st.flying = false;
-                        st.connected = true;
-                    }
-                    shared.connected.store(true, Ordering::SeqCst);
-                    // Stash the dimension for the loop thread via the world.
+                    // Single code path: handle_packet does all the
+                    // world/state bookkeeping (including a world.clear()).
                     handle_packet(&shared, Packet::JoinGame(game), &mut conn, &ev_tx)?;
+                    let mut st = shared.state.write().unwrap();
+                    st.connected = true;
+                    shared.connected.store(true, Ordering::SeqCst);
                     break;
                 }
                 Packet::Disconnect { reason } => {
@@ -1018,12 +1008,10 @@ fn handle_packet(
         }
         Packet::UnloadChunk { x, z } => {
             shared.world.write().unwrap().unload_chunk(x, z);
+            // No block change: the chunk-unload binary message already removes
+            // every block the browser knows about, so an extra edit would only
+            // fabricate a phantom change at (x << 4, 0, z << 4).
             shared.mark_chunk_dirty(x, z);
-            shared
-                .block_changes
-                .lock()
-                .unwrap()
-                .push(BlockChange { x: x << 4, y: i32::MIN, z: z << 4, state: 0 });
             let _ = ev_tx.send(Event::ChunkUnloaded { x, z });
         }
         Packet::BlockUpdate { x, y, z, state } => {
@@ -1300,10 +1288,15 @@ fn handle_packet(
         Packet::FeatureFlags(flags) => {
             *shared.feature_flags.write().unwrap() = flags;
         }
+        Packet::Ping(id) => {
+            // The server pings us to measure the round trip; echo it back
+            // the way vanilla does, otherwise it kicks the client as unresponsive.
+            let (pid, payload) = sb::pong(id);
+            let _ = conn.write_packet(pid, &payload);
+        }
         Packet::PluginMessage { .. }
         | Packet::BundleDelimiter
         | Packet::Acknowledgement(_)
-        | Packet::Ping(_)
         | Packet::ServerData { .. }
         | Packet::OpenScreen { .. }
         | Packet::CloseContainer(_)

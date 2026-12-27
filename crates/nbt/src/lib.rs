@@ -6,6 +6,8 @@
 //! Only the pieces the client actually consumes are implemented: full decoding,
 //! full encoding, and a couple of convenience accessors.  File-format specifics
 //! (gzip/GZIP framing) belong to whoever opens the file.
+#![forbid(unsafe_code)]
+
 
 use std::collections::BTreeMap;
 use std::fmt;

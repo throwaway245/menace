@@ -81,10 +81,10 @@ teleports back — that is the "my bot won't walk" symptom. So the bot:
 
 ## Gateway: the browser wire format
 
-One WebSocket at `/ws`, plus a tiny HTTP surface: `GET /` (the client), `GET /api/status`,
-`GET /api/blocks` (registry dump for tooling), `GET /api/block?x=&y=&z=` (one block, read out of
-the bot's world — server truth, unlike the page's optimistic copy), and static files under
-`/static/`.
+One WebSocket at `/ws`, plus a tiny HTTP surface: `GET /` (the client), `GET /api/status`
+(a small JSON snapshot: position, chunks, tick, clients, ping), `GET /api/block?x=&y=&z=` (one
+block, read out of the bot's world — server truth, unlike the page's optimistic copy) and the
+static files (`/app.js`, `/style.css`).
 
 ### Mouse input, and why it does not need pointer lock
 

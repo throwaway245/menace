@@ -176,7 +176,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "menace"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "menace-bot",
  "menace-gateway",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "menace-bot"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "menace-json",
  "menace-nbt",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "menace-gateway"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "menace-bot",
  "menace-json",
@@ -209,15 +209,15 @@ dependencies = [
 
 [[package]]
 name = "menace-json"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "menace-nbt"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "menace-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "flate2",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "menace-world"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "menace-json",
  "menace-nbt",

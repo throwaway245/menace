@@ -5,6 +5,8 @@
 //! dumps we embed.  Writing our own keeps the dependency tree tiny and makes it
 //! trivial to keep the parser lenient (Minecraft servers do sometimes emit
 //! slightly broken JSON, and chat components are *very* heterogeneous).
+#![forbid(unsafe_code)]
+
 
 use std::collections::BTreeMap;
 use std::fmt;

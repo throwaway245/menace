@@ -38,15 +38,17 @@ pub fn ping_with_timeout(
         )));
     }
     let json = r.string()?;
-    let response = StatusResponse::parse(&json)?;
+    let mut response = StatusResponse::parse(&json)?;
 
-    // Latency measurement: echo the payload back.
+    // Latency measurement: ping and time the echo.
+    let start = std::time::Instant::now();
     let (id, payload) = serverbound::ping_request(0x0BEEF_CAFE);
     conn.write_packet(id, &payload)?;
     let body = conn.read_packet()?;
     let mut r = Reader::new(&body);
     let _ = r.varint()?;
     let _payload = r.i64()?;
+    response.latency_ms = Some(start.elapsed().as_millis() as u64);
     conn.shutdown();
     Ok(response)
 }

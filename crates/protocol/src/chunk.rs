@@ -77,7 +77,9 @@ pub fn decode_chunk_packet(r: &mut Reader, section_count: usize) -> Result<Chunk
         }
         let mut biomes = vec![0u8; 64];
         for (i, v) in biomes_raw.iter().take(64).enumerate() {
-            biomes[i] = *v as u8;
+            // Vanilla biome registry ids fit in u8, but a modded server may
+            // not: clamp instead of truncating.
+            biomes[i] = (*v).min(u8::MAX as u32) as u8;
         }
         sections.push(Section {
             block_count,

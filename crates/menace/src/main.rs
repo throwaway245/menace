@@ -2,6 +2,7 @@
 //!
 //! Connects to a Minecraft server and either serves the browser client or runs
 //! headless with a small REPL.
+#![forbid(unsafe_code)]
 
 use std::sync::Arc;
 use std::time::Duration;
