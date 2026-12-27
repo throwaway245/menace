@@ -175,8 +175,13 @@ look direction changes, not per frame. The bot integrates it at 20 Hz.
   allocates nothing. Faces are emitted in `[0,1,2,0,2,3]` order, skipping vertices the box does
   not have (slabs, stairs, panes…).
 * Meshing is queued per chunk, sorted by distance to the player, and drained under a time budget
-  per frame (`pumpMeshing`, 8 ms) — nearby chunks appear first and a single expensive chunk cannot
-  stall the frame.
+  per frame (8 ms) — nearby chunks appear first and a single expensive chunk cannot stall the
+  frame.
+* **The mesh window follows the render distance, not the server.** The server keeps sending chunks
+  it thinks we might want; meshing all of them costs both time and GPU memory, and on a software
+  renderer that is the entire frame budget. Chunks inside `renderDistance + 1` are meshed (the
+  extra ring means the far edge is not a hole), meshes well outside are evicted, and crossing a
+  chunk border re-centres the window and re-queues what just came into range.
 * Rendering: one `drawElements` per section mesh, frustum culling per chunk, a per-face shade
   factor baked into vertex colours, and a procedural grain term so large flat surfaces are not
   perfectly uniform. Sky is a separate full-screen program with a vertical gradient.
