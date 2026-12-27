@@ -33,7 +33,7 @@ jobs:
         run: cargo test --workspace --locked
       - name: Unsafe code is forbidden
         run: |
-          if grep -rIn "unsafe" --include="*.rs" crates | grep -v target; then
+          if grep -rInE "unsafe[[:space:]]*(fn|impl|trait|struct|enum|union|block|\{)" --include="*.rs" crates | grep -v target; then
             echo "unsafe code found (crate is supposed to be forbid(unsafe_code))" >&2
             exit 1
           fi

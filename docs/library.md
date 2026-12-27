@@ -153,8 +153,10 @@ the same way the bot does. `TICK_MS` is 50; the loop keeps ~20 ticks/s.
 
 ## Notes and limits
 
-* Offline mode only: the encryption handshake is implemented, the Mojang session POST is not, so
-  `online-mode=true` servers will reject the login.
+* `Auth::Microsoft` (via `menace-auth`) does the full launcher chain — device-code sign-in,
+  Xbox Live, XSTS, Minecraft profile and the session-server join — before the login handshake.
+  The access token is passed through `Auth::Microsoft` and the join POST happens inside the
+  Encryption Request handling. Offline mode (`Auth::Offline`) is unchanged and skips all of it.
 * 1.20.1 / protocol 763 only. The packet ids and the chunk format are version specific.
 * Light data and block entities are parsed only best-effort; see `docs/protocol.md` for why that is
   deliberate (a client that refuses a chunk freezes).

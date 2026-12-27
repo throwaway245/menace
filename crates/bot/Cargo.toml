@@ -10,3 +10,4 @@ menace-json.workspace = true
 menace-nbt.workspace = true
 menace-protocol.workspace = true
 menace-world.workspace = true
+menace-auth.workspace = true

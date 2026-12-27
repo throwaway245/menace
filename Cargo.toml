@@ -8,6 +8,7 @@ members = [
     "crates/bot",
     "crates/gateway",
     "crates/menace",
+    "crates/auth",
 ]
 
 [workspace.package]
@@ -24,6 +25,7 @@ menace-protocol = { path = "crates/protocol" }
 menace-world = { path = "crates/world" }
 menace-bot = { path = "crates/bot" }
 menace-gateway = { path = "crates/gateway" }
+menace-auth = { path = "crates/auth" }
 
 # The only external crates in the whole project.  Everything that carries
 # actual protocol/game logic is implemented in this repository.
@@ -31,6 +33,7 @@ flate2 = "1"   # zlib, needed for the post-compression packet format
 aes = "0.8"    # AES-128 block cipher; the CFB8 mode itself lives in our code
 rsa = "0.9"    # RSA PKCS#1 v1.5 encryption of the shared secret
 sha1 = "0.10"  # SHA-1 for the encryption hash and the WebSocket handshake
+ureq = "3"     # the only HTTP client: TLS to Microsoft/Mojang for online-mode login
 
 [profile.release]
 opt-level = 3

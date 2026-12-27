@@ -43,9 +43,11 @@ const READ_SLICE: Duration = Duration::from_millis(10);
 pub enum Auth {
     /// No session server check (offline-mode / LAN servers).
     Offline,
-    /// Reserved for Microsoft accounts: stored so the CLI can report clearly
-    /// what is missing instead of failing with a cryptic kick.
-    Microsoft { access_token: String },
+    /// Microsoft account: the access token from
+    /// `menace_auth::authenticate` plus the profile UUID. The bot posts the
+    /// session join inside the Encryption Response handling (see
+    /// `docs/protocol.md` — online mode).
+    Microsoft { access_token: String, uuid: u128 },
 }
 
 #[derive(Clone, Debug)]
@@ -238,7 +240,10 @@ impl Bot {
         let (host, port) = split_addr(&config.address);
         let (id, payload) = sb::handshake(config.protocol.number(), &host, port, 2);
         conn.write_packet(id, &payload)?;
-        let (id, payload) = sb::login_start(&config.username, None);
+        let (id, payload) = match &config.auth {
+            Auth::Offline => sb::login_start(&config.username, None),
+            Auth::Microsoft { uuid, .. } => sb::login_start(&config.username, Some(*uuid)),
+        };
         conn.write_packet(id, &payload)?;
 
         // ---- login-state loop
@@ -261,21 +266,26 @@ impl Bot {
                     public_key,
                     verify_token,
                 } => {
-                    // Respond regardless: offline-mode servers may still ask for
-                    // encryption, and an online-mode server will tell us off
-                    // afterwards with a readable reason.
                     let secret = menace_protocol::crypt::random_secret()?;
+                    // Online mode: the client posts the session join before
+                    // encryption starts. Offline mode does not post anything —
+                    // there is no session server to prove ownership to.
+                    if let Auth::Microsoft {
+                        access_token,
+                        uuid,
+                    } = &config.auth
+                    {
+                        let server_hash =
+                            menace_protocol::crypt::server_hash(&server_id, &secret, &public_key);
+                        menace_auth::session_join(access_token, &format!("{uuid:032x}"), &server_hash)
+                            .map_err(|e| BotError::Auth(e.to_string()))?;
+                    }
                     let enc_secret = menace_protocol::crypt::rsa_encrypt(&public_key, &secret)?;
                     let enc_token =
                         menace_protocol::crypt::rsa_encrypt(&public_key, &verify_token)?;
                     let (id, payload) = sb::encryption_response(&enc_secret, &enc_token);
                     conn.write_packet(id, &payload)?;
                     conn.enable_encryption(&secret);
-                    // The session server "join" call needs HTTPS; see README.
-                    let _ = menace_protocol::crypt::server_hash(&server_id, &secret, &public_key);
-                    if let Auth::Microsoft { .. } = config.auth {
-                        // (roadmap) session join over TLS
-                    }
                 }
                 Packet::LoginPluginRequest { message_id, .. } => {
                     let (id, payload) = sb::login_plugin_response(message_id, None);

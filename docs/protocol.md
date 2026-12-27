@@ -55,10 +55,13 @@ Online mode inserts `Encryption Request`/`Response` between Login Start and comp
 the server sends its RSA public key (DER, X.509 `SubjectPublicKeyInfo`) plus a verify token;
 the client generates a 16-byte shared secret, RSA-PKCS#1-v1.5-encrypts both the secret and the
 token, POSTs `sha1(server_id + secret + public_key)` to `sessionserver.mojang.com` (signed form
-`-`), and sends both ciphertexts back. Then everything is CFB8.
+`-`) along with its Minecraft access token and selected profile UUID — this is the client-side
+part of online mode — and sends both ciphertexts back. Then everything is CFB8.
 
-> Menace implements the handshake and encryption but not the Mojang session POST, so it plays on
-> `online-mode=false` servers (and on LAN worlds) only. `--auth microsoft` is not wired up.
+> Online mode (`--online`) resolves the account with the MS device-code flow
+> (`menace-auth`): device code → Xbox Live → XSTS → Minecraft access token → profile, and sends
+> the real profile UUID in the Login Start packet. The session join POST happens inside the
+> Encryption Request handler, before encryption starts; see `docs/architecture.md`.
 
 ## Play — the packets this client cares about
 
@@ -229,9 +232,6 @@ payload is a JSON chat component — `crates/json` parses it and `plain()` flatt
 
 ## Things that are *not* in this client
 
-* Microsoft/Xbox authentication (the session POST to `sessionserver.mojang.com`). Encryption
-  itself works; only the "prove you own the account" step is missing, so `online-mode=false`
-  servers only.
 * Protocol versions other than 763. The play packet ids are version specific; 1.20.2+ also moved
   configuration into its own state, which this client does not implement.
 * Light, block entities beyond best effort, entities' metadata/models, sounds, inventories

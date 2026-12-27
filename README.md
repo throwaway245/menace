@@ -17,8 +17,9 @@ renders the world in a browser, and can be driven programmatically from Rust.
 Almost everything is written from scratch: the packet codec (VarInt, framing,
 zlib, AES-CFB8), NBT, the chunk/palette decoder, world storage, the physics the
 client has to run locally so the server accepts your movement, the HTTP server,
-the WebSocket server, the WebGL renderer and the mesher. The only dependencies
-are `flate2` (zlib), `aes`, `rsa` and `sha1`.
+the WebSocket server, the WebGL renderer and the mesher. The only external dependencies
+are `flate2` (zlib), `aes`, `rsa`, `sha1` and `ureq` (the HTTP client used for
+online-mode sign-in; it pulls in `rustls` for TLS).
 
 ---
 
@@ -27,6 +28,8 @@ are `flate2` (zlib), `aes`, `rsa` and `sha1`.
 Works today, against a vanilla **1.20.1 (protocol 763)** server:
 
 * offline-mode login, compression, AES/CFB8 encryption handshake with RSA key exchange
+* Microsoft/Xbox online login — device-code sign-in, Xbox Live → XSTS → Minecraft
+  profile, the Mojang session join, then the encrypted login; `--online --client-id <ID>`
 * chunk data + light + block entities, palette decoding, world storage
 * movement (walk / sprint / sneak / jump / fly), server-side position corrections
 * digging (survival break times *and* creative instant break), placing, hotbar, creative inventory
@@ -34,8 +37,7 @@ Works today, against a vanilla **1.20.1 (protocol 763)** server:
 * a browser client: WebGL2 renderer, mouse-look, WASD, dig/place, chat, hotbar, block palette
 * a Rust library (`menace-bot`) with events and commands, plus a headless REPL in the CLI
 
-Not implemented (yet): Microsoft/Xbox authentication (offline or `online-mode=false`
-servers only), other protocol versions, block *textures* (colours are derived from
+Not implemented (yet): other protocol versions, block *textures* (colours are derived from
 the vanilla texture averages plus biome tints), entity models/animation, sounds,
 inventory screens beyond the hotbar, and redstone-level prediction.
 
@@ -62,6 +64,42 @@ Point it at your own test server, e.g. a vanilla 1.20.1 server with
 java -jar server.jar --nogui          # in one terminal
 cargo run -p menace -- --server 127.0.0.1:25565 --username Menace
 ```
+
+### Microsoft online mode
+
+With no `--client-id`, `--online` fails with clear registration instructions. To use a
+Microsoft account against an `online-mode=true` server, register your own Entra ID
+(Azure AD) app and pass it:
+
+```bash
+cargo run --release -p menace -- --online --client-id <APP-ID> --server play.example.net:25565
+# or: MENACE_CLIENT_ID=<APP-ID> cargo run --release -p menace -- --online --server play.example.net:25565
+```
+
+It signs you in with the OAuth 2.0 **device-code flow**: the CLI prints a URL and a
+short code, you sign in from any browser (a consumer Microsoft account — the
+`XboxLive.signin` scope rejects work/school accounts), and the CLI polls for the result.
+No redirect URI, no client secret and no local web server are needed.
+
+App registration (about 5 minutes):
+
+1. Open https://portal.azure.microsoft.com/ → **Microsoft Entra ID** → **App registrations**
+   → **New registration**.
+2. In **Supported account types** pick **Personal Microsoft accounts only**.
+   XboxLive.signin only works with consumer accounts — work/school accounts are rejected.
+3. In **Authentication → Advanced settings**, set **Allow public client flows: Yes**.
+   Without this, the device-code flow is refused.
+4. No redirect URI and no client secret are needed (public-client flow).
+5. Apps created **after May 2023** must request Minecraft API approval via
+   https://aka.ms/mce-reviewappid and wait for Mojang's review before the Minecraft API
+   will work.
+6. Copy the app's **Application (client) ID** and pass it as `--client-id` or
+   `MENACE_CLIENT_ID`.
+
+The full sign-in chain and the exact wire format are documented in
+`docs/protocol.md` and `docs/architecture.md`. Tokens are never written to disk —
+they live in the `Auth::Microsoft` config and the session-join POST happens inside
+the Encryption Request handler.
 
 Headless (no browser, REPL on stdin):
 
