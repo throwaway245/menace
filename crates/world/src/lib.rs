@@ -7,6 +7,8 @@
 //! Everything here is plain `std`; the structs are `Send + Sync` so the network
 //! thread, the bot tick loop and the browser gateway can share one world behind
 //! an `RwLock`.
+#![forbid(unsafe_code)]
+
 
 pub mod blocks;
 pub mod registries;
@@ -32,13 +34,14 @@ const SECTION_VOLUME: usize = 4096;
 
 impl Section {
     pub fn from_blocks(blocks: &[u16]) -> Section {
+        // Unique states, in first-seen order.  A section can hold up to 4096
+        // distinct states (16x16x16), so this is deliberately unbounded: the
+        // wire format allows palettes of up to 16 bits, and a section full of
+        // distinct blocks must not silently collapse onto one state.
         let mut palette: Vec<u16> = Vec::new();
         for &b in blocks.iter().take(SECTION_VOLUME) {
             if !palette.contains(&b) {
                 palette.push(b);
-                if palette.len() > 128 {
-                    break;
-                }
             }
         }
         let air = BlockTable::get().air();
@@ -65,8 +68,15 @@ impl Section {
         let per_long = 64 / bits as usize;
         let longs = SECTION_VOLUME.div_ceil(per_long);
         let mut data = vec![0u64; longs];
+        // Palette lookups must be O(1) — the inner loop runs 4096 times per
+        // section.  A state either has a palette entry or it does not, and the
+        // palette itself is built from these blocks, so absence is impossible.
+        let mut pos_of_state = std::collections::HashMap::new();
+        for (i, &s) in palette.iter().enumerate() {
+            pos_of_state.insert(s, i as u64);
+        }
         for (i, &b) in blocks.iter().take(SECTION_VOLUME).enumerate() {
-            let index = palette.iter().position(|&p| p == b).unwrap_or(0) as u64;
+            let index = pos_of_state[&b];
             let word = i / per_long;
             let shift = (i % per_long) * bits as usize;
             data[word] |= index << shift;
@@ -97,21 +107,23 @@ impl Section {
         self.palette.get(idx).copied().unwrap_or(0)
     }
 
-    /// Mutable access: promotes the palette if needed, then writes through.
+    /// Mutable access: writes the value through, keeping the palette and the
+    /// non-air count consistent.
     pub fn set(&mut self, x: usize, y: usize, z: usize, value: u16) {
         let index = (y << 8) | (z << 4) | x;
-        if self.bits == 0 {
-            if self.palette.first().copied().unwrap_or(0) == value {
-                return;
-            }
-            // expand to a real palette
-            let mut blocks = vec![self.palette.first().copied().unwrap_or(0); SECTION_VOLUME];
-            blocks[index] = value;
-            let non_air = self.non_air;
-            *self = Section::from_blocks(&blocks);
-            self.non_air = non_air;
+        let old = self.get_index(index);
+        if old == value {
             return;
         }
+
+        if self.bits == 0 {
+            // Expand the uniform section into a real palette.
+            let mut blocks = vec![old; SECTION_VOLUME];
+            blocks[index] = value;
+            *self = Section::from_blocks(&blocks);
+            return;
+        }
+
         let pos = match self.palette.iter().position(|&p| p == value) {
             Some(p) => p,
             None => {
@@ -125,9 +137,7 @@ impl Section {
                         blocks[i] = self.get_index(i);
                     }
                     blocks[index] = value;
-                    let non_air = self.non_air;
                     *self = Section::from_blocks(&blocks);
-                    self.non_air = non_air;
                     return;
                 }
             }
@@ -137,8 +147,12 @@ impl Section {
         let shift = (index % per_long) * self.bits as usize;
         let mask = ((1u64 << self.bits) - 1) << shift;
         self.data[word] = (self.data[word] & !mask) | ((pos as u64) << shift);
+
+        // Keep the non-air count truthful now that we know old and new.
         let air = BlockTable::get().air();
-        if value != air {
+        if old != air && value == air {
+            self.non_air = self.non_air.saturating_sub(1);
+        } else if old == air && value != air {
             self.non_air = self.non_air.saturating_add(1);
         }
     }
@@ -563,5 +577,62 @@ mod tests {
         world.insert_chunk(&flat_chunk(0, 0, stone));
         assert!(world.box_collides((1.0, 15.0, 1.0), (2.0, 16.8, 2.0)));
         assert!(!world.box_collides((1.0, 16.0, 1.0), (2.0, 17.8, 2.0)));
+    }
+
+    #[test]
+    fn palette_handles_many_states_without_collapsing() {
+        // A section holding more distinct states than the old 128-entry cap
+        // must round-trip every one of them, not collapse onto palette[0].
+        let table = BlockTable::get();
+        let state_count = table.len().min(512);
+        let mut blocks = vec![0u16; SECTION_VOLUME];
+        for i in 0..SECTION_VOLUME {
+            blocks[i] = (i % state_count) as u16;
+        }
+        let section = Section::from_blocks(&blocks);
+        for i in 0..SECTION_VOLUME {
+            assert_eq!(section.get_index(i), (i % state_count) as u16, "block {i}");
+        }
+    }
+
+    #[test]
+    fn set_tracks_the_non_air_count() {
+        let air = BlockTable::get().air();
+        let stone = BlockTable::get().state_id("stone").unwrap();
+        let wood = BlockTable::get().state_id("oak_planks").unwrap_or(stone);
+        let mut section = Section::from_blocks(&vec![air; SECTION_VOLUME]);
+        assert_eq!(section.non_air, 0);
+        assert!(section.is_empty());
+
+        // air -> stone: one non-air block, section no longer empty
+        section.set(0, 0, 0, stone);
+        assert_eq!(section.non_air, 1);
+        assert!(!section.is_empty());
+        assert_eq!(section.get(0, 0, 0), stone);
+
+        // stone -> wood: still one non-air block
+        section.set(0, 0, 0, wood);
+        assert_eq!(section.non_air, 1);
+        assert_eq!(section.get(0, 0, 0), wood);
+
+        // wood -> air: back to empty
+        section.set(0, 0, 0, air);
+        assert_eq!(section.non_air, 0);
+        assert!(section.is_empty());
+        assert_eq!(section.get(0, 0, 0), air);
+    }
+
+    #[test]
+    fn set_expands_the_palette_past_one_entry() {
+        let air = BlockTable::get().air();
+        let stone = BlockTable::get().state_id("stone").unwrap();
+        let dirt = BlockTable::get().state_id("dirt").unwrap_or(stone);
+        // A uniform air section becomes a real palette on the first write.
+        let mut section = Section::from_blocks(&vec![air; SECTION_VOLUME]);
+        section.set(1, 1, 1, stone);
+        section.set(2, 2, 2, dirt);
+        assert_eq!(section.get(1, 1, 1), stone);
+        assert_eq!(section.get(2, 2, 2), dirt);
+        assert_eq!(section.non_air, 2);
     }
 }

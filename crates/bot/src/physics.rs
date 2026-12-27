@@ -189,13 +189,19 @@ fn collides_below(world: &World, pos: Vec3) -> bool {
 
 /// Horizontal movement, one axis at a time so we slide along walls.
 fn move_horizontal(world: &World, state: &mut PlayerState, dx: f64, dz: f64) {
-    state.position = sweep(world, state.position, dx, true);
-    state.position = sweep(world, state.position, dz, false);
-    if !state.flying && collides(world, state.position) {
-        if let Some(step) = try_step_up(world, state, dx, dz) {
-            state.position.y = step;
+    let start = state.position;
+    let intended = Vec3::new(start.x + dx, start.y, start.z + dz);
+    // Vanilla's `maxUpStep`: if the intended footprint is obstructed, try to
+    // step onto a slab or a single block first.  Only if neither fits do we
+    // fall back to sliding along the wall.
+    if !state.flying && state.on_ground && !collides(world, start) && collides(world, intended) {
+        if let Some(candidate) = try_step_up(world, state, intended) {
+            state.position = candidate;
+            return;
         }
     }
+    state.position = sweep(world, start, dx, true);
+    state.position = sweep(world, state.position, dz, false);
 }
 
 fn sweep(world: &World, start: Vec3, amount: f64, is_x: bool) -> Vec3 {
@@ -220,19 +226,13 @@ fn sweep(world: &World, start: Vec3, amount: f64, is_x: bool) -> Vec3 {
     pos
 }
 
-/// Step up onto slabs and single blocks, like vanilla's `maxUpStep`.
-fn try_step_up(world: &World, state: &PlayerState, dx: f64, dz: f64) -> Option<f64> {
-    if !state.on_ground {
-        return None;
-    }
+/// Find the first height (0.5 slab, then 1.0 block) at the intended
+/// footprint where the player fits.
+fn try_step_up(world: &World, _state: &PlayerState, intended: Vec3) -> Option<Vec3> {
     for height in [0.5, 1.0] {
-        let candidate = Vec3::new(
-            state.position.x + dx,
-            state.position.y + height,
-            state.position.z + dz,
-        );
+        let candidate = Vec3::new(intended.x, intended.y + height, intended.z);
         if !collides(world, candidate) {
-            return Some(candidate.y);
+            return Some(candidate);
         }
     }
     None
@@ -321,6 +321,39 @@ mod tests {
             (state.position.x - 8.0).abs() < 0.5,
             "should not drift sideways, x = {}",
             state.position.x
+        );
+    }
+
+    #[test]
+    fn walks_up_single_blocks() {
+        let mut world = flat_world(64);
+        let stone = BlockTable::get().state_id("stone").unwrap();
+        // a 1-high block a couple of tiles ahead, as a doorstep would be
+        world.set_block(8, 65, 12, stone);
+        let mut state = PlayerState::default();
+        state.position = Vec3::new(8.0, 65.0, 8.0);
+        state.on_ground = true;
+        let input = Input {
+            forward: 1.0,
+            yaw: Some(0.0),
+            ..Default::default()
+        };
+        let mut max_y = 0.0f64;
+        for _ in 0..80 {
+            tick(&world, &mut state, &input);
+            max_y = max_y.max(state.position.y);
+        }
+        // The player walks over the doorstep (z passes 12) and climbs it (y
+        // rises above the floor level) — the wall is not a wall here.
+        assert!(
+            state.position.z > 12.6,
+            "did not walk onto/past the block: z = {}",
+            state.position.z
+        );
+        assert!(
+            max_y > 65.6,
+            "did not step up onto the block: max y = {}",
+            max_y
         );
     }
 

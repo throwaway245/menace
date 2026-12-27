@@ -16,6 +16,8 @@
 //! let info = status::ping("localhost:25565", ProtocolVersion::V1_20_1).unwrap();
 //! println!("{} — {}/{} players", info.description, info.players_online, info.players_max);
 //! ```
+#![forbid(unsafe_code)]
+
 
 pub mod buf;
 pub mod chunk;

@@ -1,0 +1,10 @@
+[package]
+name = "menace-auth"
+description = "Microsoft Account (consumer) authentication for Java Edition online mode: device-code flow, Xbox Live, XSTS, Minecraft profile and the session server join."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+menace-json.workspace = true
+ureq.workspace = true

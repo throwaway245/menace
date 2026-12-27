@@ -2,6 +2,7 @@
 //!
 //! Connects to a Minecraft server and either serves the browser client or runs
 //! headless with a small REPL.
+#![forbid(unsafe_code)]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,10 +13,13 @@ const DEFAULT_PORT: u16 = 8080;
 
 struct Options {
     server: String,
-    username: String,
+    /// None = take the default ("Menace"); the Microsoft profile name wins
+    /// in online mode (a warning is printed if it is ignored).
+    username: Option<String>,
     port: u16,
     headless: bool,
     online: bool,
+    client_id: Option<String>,
     view_distance: Option<i8>,
 }
 
@@ -23,10 +27,11 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             server: "127.0.0.1:25565".into(),
-            username: "Menace".into(),
+            username: None,
             port: DEFAULT_PORT,
             headless: false,
             online: false,
+            client_id: None,
             view_distance: None,
         }
     }
@@ -44,7 +49,9 @@ OPTIONS:
     -s, --server <HOST:PORT>   server to join            [default: 127.0.0.1:25565]
     -u, --username <NAME>      account name              [default: Menace]
     -p, --port <PORT>          browser UI port           [default: {port}]
-        --online               use a Microsoft account instead of offline mode
+        --online               use a Microsoft account (device code sign-in)
+        --client-id <ID>       Entra ID (Azure AD) app client ID for --online
+                               (or set the MENACE_CLIENT_ID environment variable)
         --view-distance <N>    request a smaller view distance
         --headless             no browser UI, run a REPL on stdin
     -h, --help                 print this help
@@ -53,6 +60,7 @@ OPTIONS:
 EXAMPLES:
     menace --server play.example.net:25565 --username Steve
     menace --headless --server 127.0.0.1:25565
+    menace --online --client-id 9ea3e... --server play.example.net:25565
 
 The browser UI is served on http://localhost:<PORT>/ — click to capture the
 mouse and play.  While it runs the process also exposes a JSON status endpoint
@@ -81,13 +89,14 @@ fn parse_args() -> Result<Options, String> {
                 std::process::exit(0);
             }
             "-s" | "--server" => options.server = value("--server")?,
-            "-u" | "--username" => options.username = value("--username")?,
+            "-u" | "--username" => options.username = Some(value("--username")?),
             "-p" | "--port" => {
                 options.port = value("--port")?
                     .parse()
                     .map_err(|_| "--port must be a number".to_string())?
             }
             "--online" => options.online = true,
+            "--client-id" => options.client_id = Some(value("--client-id")?),
             "--headless" => options.headless = true,
             "--protocol" => {
                 // only 1.20.1 is spoken today; accept the number for clarity
@@ -132,19 +141,65 @@ fn main() {
 fn run(options: Options) -> Result<(), String> {
     println!("menace {} — Minecraft Java Edition client", env!("CARGO_PKG_VERSION"));
     println!("  server   {}", options.server);
-    println!("  username {}", options.username);
 
+    // Resolve the Microsoft account up front — there is no point connecting
+    // to the server (or printing its address) if the account cannot be
+    // resolved.
+    let mut auth = Auth::Offline;
+    let mut username = options.username.clone().unwrap_or_else(|| "Menace".into());
     if options.online {
-        return Err("Microsoft authentication is not implemented yet; \n\
-       join an online-mode=false server instead (or remove --online)"
-            .into());
+        let client_id = options
+            .client_id
+            .clone()
+            .or_else(|| std::env::var("MENACE_CLIENT_ID").ok().filter(|s| !s.is_empty()))
+            .ok_or_else(|| client_id_help())?;
+        let started = std::time::Instant::now();
+        let mut polls = 0usize;
+        let account = menace_auth::authenticate(
+            &client_id,
+            |dc| {
+                println!("Microsoft login — sign in in your browser:");
+                println!("  1. open {}", dc.verification_uri);
+                println!("  2. enter the code: {}", dc.user_code);
+                println!("  3. wait for this terminal (expires in {}s)", dc.expires_in);
+                println!();
+                println!("waiting for sign-in...");
+            },
+            || {
+                polls += 1;
+                if polls % 10 == 1 {
+                    println!("  waiting… ({:.0}s)", started.elapsed().as_secs_f64());
+                }
+            },
+        )
+        .map_err(|e| format!("Microsoft sign-in failed: {e}"))?;
+
+        if let Some(flag) = &options.username {
+            if flag != &account.username {
+                println!(
+                    "  note  --username '{flag}' is ignored in online mode; joining as '{}'",
+                    account.username
+                );
+            }
+        }
+        println!("  account {} ({})", account.username, account.uuid_with_dashes());
+        auth = Auth::Microsoft {
+            access_token: account.access_token,
+            uuid: account.uuid,
+        };
+        username = account.username;
+    }
+
+    println!("  username {username}");
+    if options.online {
+        println!("  auth     Microsoft (device code)");
     }
 
     let mut config = BotConfig {
         address: options.server.clone(),
-        username: options.username.clone(),
+        username,
         protocol: ProtocolVersion::V1_20_1,
-        auth: Auth::Offline,
+        auth,
         ..Default::default()
     };
     if let Some(distance) = options.view_distance {
@@ -197,6 +252,31 @@ fn run(options: Options) -> Result<(), String> {
             }
         }
     }
+}
+
+/// The exact registration instructions shown when the user didn't pass any
+/// client ID. Menace never ships a default Entra ID app.
+fn client_id_help() -> String {
+    String::from(
+        "Microsoft online mode needs a client ID. Menace does not ship one — you must register\n\
+         your own Entra ID (Azure AD) app (about 5 minutes):\n\
+\n\
+         1. Open https://portal.azure.microsoft.com/ and create an app registration\n\
+            (App registrations > New registration).\n\
+         2. In \"Supported account types\" pick \"Personal Microsoft accounts only\".\n\
+            XboxLive.signin only works with consumer accounts; work/school\n\
+            accounts are rejected either way.\n\
+         3. In Authentication > Advanced settings, set \"Allow public client\n\
+            flows\" to \"Yes\" — without this, the device-code flow is refused.\n\
+         4. No redirect URI and no client secret are needed (public-client flow).\n\
+         5. Apps created after May 2023 must request Minecraft API approval via\n\
+            https://aka.ms/mce-reviewappid and wait for Mojang to approve the app\n\
+            before the Minecraft API will work.\n\
+         6. Copy the app's \"Application (client) ID\" and pass it with --client-id <ID>,\n\
+            or set MENACE_CLIENT_ID=<ID>.\n\
+\n\
+         See README.md > Microsoft online mode for the full walkthrough.",
+    )
 }
 
 /// A tiny REPL for headless use, mostly so the library is easy to poke at by

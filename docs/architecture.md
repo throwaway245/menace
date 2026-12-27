@@ -32,7 +32,8 @@ browser never needs protocol knowledge, and a bot can be scripted headlessly.
 | `menace-nbt` | NBT decode/encode, both the named form (files) and the unnamed form, plus `i32`-prefixed network NBT. |
 | `menace-protocol` | VarInt/BE primitives, packet framing, zlib, AES-CFB8, packet ids, packet structs, chunk/palette decoding. No I/O policy — just bytes. |
 | `menace-world` | the client's copy of the world: `World` of `Section`s, the block-state registry (`BlockTable`: names, shapes, tints, collision boxes), `highest_block`, `is_solid`, DDA `raycast`. |
-| `menace-bot` | login + encryption, the packet loop, physics, digging/placing, chat, events, commands. The public library. |
+| `menace-auth` | the launcher chain for Microsoft accounts: device-code sign-in, Xbox Live → XSTS → Minecraft access token → profile, and the session-server join POST. |
+| `menace-bot` | login + encryption + the Mojang session join, the packet loop, physics, digging/placing, chat, events, commands. The public library. |
 | `menace-gateway` | a hand-written HTTP/1.1 server and RFC 6455 WebSocket server, world delta streaming, input decoding. |
 | `menace` | the CLI: wires a bot to a gateway, serves `web/`, or runs a REPL. |
 
@@ -81,10 +82,10 @@ teleports back — that is the "my bot won't walk" symptom. So the bot:
 
 ## Gateway: the browser wire format
 
-One WebSocket at `/ws`, plus a tiny HTTP surface: `GET /` (the client), `GET /api/status`,
-`GET /api/blocks` (registry dump for tooling), `GET /api/block?x=&y=&z=` (one block, read out of
-the bot's world — server truth, unlike the page's optimistic copy), and static files under
-`/static/`.
+One WebSocket at `/ws`, plus a tiny HTTP surface: `GET /` (the client), `GET /api/status`
+(a small JSON snapshot: position, chunks, tick, clients, ping), `GET /api/block?x=&y=&z=` (one
+block, read out of the bot's world — server truth, unlike the page's optimistic copy) and the
+static files (`/app.js`, `/style.css`).
 
 ### Mouse input, and why it does not need pointer lock
 

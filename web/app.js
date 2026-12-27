@@ -25,6 +25,421 @@ function hash3(x, y, z) {
   return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
 }
 
+// ----------------------------------------------------------------- textures
+//
+// Procedurally generated 16x16 textures packed into a 512x512 atlas (32 slots
+// per row, 16 texels each).  Nothing is shipped: every texture is painted here,
+// so the client has no asset files at all.  Textures are deterministic per
+// block name, so a given world looks identical on every machine.
+
+const TEX_SIZE = 16;
+const ATLAS_SIZE = 512;
+const SLOTS_PER_ROW = ATLAS_SIZE / TEX_SIZE;           // 32
+const SLOTS_PER_ATLAS = SLOTS_PER_ROW * SLOTS_PER_ROW;  // 1024
+
+const atlasCanvas = document.createElement('canvas');
+atlasCanvas.width = ATLAS_SIZE;
+atlasCanvas.height = ATLAS_SIZE;
+const atlasCtx = atlasCanvas.getContext('2d', { willReadFrequently: true });
+atlasCtx.imageSmoothingEnabled = false;
+
+const textureSlotCache = new Map(); // "<name>:<face>" -> slot index
+let atlasSlots = 0;
+let atlasDirty = false;
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function hashString(s) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function paintTex(data, x, y, c, a) {
+  x = Math.round(x); y = Math.round(y);
+  if (x < 0 || x >= TEX_SIZE || y < 0 || y >= TEX_SIZE) return;
+  const o = (y * TEX_SIZE + x) * 4;
+  data[o] = Math.max(0, Math.min(255, c[0]));
+  data[o + 1] = Math.max(0, Math.min(255, c[1]));
+  data[o + 2] = Math.max(0, Math.min(255, c[2]));
+  data[o + 3] = a === undefined ? 255 : a;
+}
+
+function makeTexture(name, face) {
+  const short = name.replace(/^minecraft:/, '');
+  const rng = mulberry32(hashString(short) ^ (face === 'top' ? 0x61 : face === 'side' ? 0x62 : 0x63));
+  const size = TEX_SIZE;
+  const data = new Uint8ClampedArray(size * size * 4);
+
+  const shade = (c, k) => [c[0] * k, c[1] * k, c[2] * k];
+
+  const speck = (base, amp, darkChance, lightChance, alpha) => {
+    // Chunky 2x2 noise patches, the way real 16x16 block textures look:
+    // reads as a few tones rather than film grain.
+    for (let cy = 0; cy < size; cy += 2) for (let cx = 0; cx < size; cx += 2) {
+      const k = 1 + (rng() - 0.5) * 2 * amp;
+      let c = shade(base, k);
+      const r = rng();
+      if (r < darkChance) c = shade(base, k * 0.6);
+      else if (r > 1 - lightChance) c = shade(base, k * 1.22);
+      for (let y = cy; y < Math.min(size, cy + 2); y++) {
+        for (let x = cx; x < Math.min(size, cx + 2); x++) {
+          paintTex(data, x, y, c, alpha);
+        }
+      }
+    }
+  };
+
+  const planks = (base, bands, separator, verticalSeams) => {
+    const bandH = Math.floor(size / bands);
+    for (let r = 0; r < bands; r++) {
+      const k = 0.88 + rng() * 0.22;
+      const y0 = Math.floor(r * bandH);
+      for (let y = y0; y < y0 + bandH - 1; y++) {
+        for (let x = 0; x < size; x++) {
+          const grain = 1 + Math.sin(x * 1.31 + r * 2.7) * 0.05 + (rng() - 0.5) * 0.07;
+          paintTex(data, x, y, shade(base, k * grain));
+        }
+      }
+      for (let x = 0; x < size; x++) paintTex(data, x, y0 + bandH - 1, separator);
+      if (verticalSeams) {
+        const seamX = Math.floor(rng() * size);
+        for (let y = y0; y < y0 + bandH; y++) paintTex(data, seamX, y, separator);
+      }
+    }
+  };
+
+  const bricks = (base, grout, rows, perRow) => {
+    const brickW = size / perRow;
+    const brickH = size / rows;
+    for (let r = 0; r < rows; r++) {
+      const y0 = Math.floor(r * brickH);
+      const offset = (r % 2) ? Math.floor(brickW / 2) : 0;
+      for (let bx = 0; bx < perRow; bx++) {
+        const x0 = Math.floor(bx * brickW);
+        const k = 0.78 + rng() * 0.4;
+        for (let y = y0; y < y0 + brickH - 1; y++) {
+          for (let x = x0 + offset; x < Math.min(size, x0 + brickW + offset); x++) {
+            paintTex(data, x % size, y, shade(base, k));
+          }
+        }
+      }
+      for (let x = 0; x < size; x++) paintTex(data, x, y0 + brickH - 1, grout);
+    }
+  };
+
+  const cells = (base, gap, cell) => {
+    for (let cy = 0; cy < size; cy += cell) {
+      for (let cx = 0; cx < size; cx += cell) {
+        const k = 0.74 + rng() * 0.5;
+        for (let y = cy; y < Math.min(size, cy + cell - 1); y++) {
+          for (let x = cx; x < Math.min(size, cx + cell - 1); x++) {
+            paintTex(data, x, y, shade(base, k));
+          }
+        }
+      }
+    }
+    for (let x = cell - 1; x < size; x += cell) paintTex(data, x, 0, gap), paintTex(data, x, 1, gap);
+    for (let y = cell - 1; y < size; y += cell) for (let x = 0; x < size; x++) paintTex(data, x, y, gap);
+  };
+
+  const rings = (cBase, cDark, cLight) => {
+    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+      const d = Math.hypot(x - 7.5, y - 7.5);
+      const jitter = (rng() - 0.5) * 0.7;
+      const t = Math.floor(d * 1.5 + jitter) % 2;
+      paintTex(data, x, y, t ? cLight : cBase);
+    }
+    for (let x = 6; x < 10; x++) for (let y = 6; y < 10; y++) paintTex(data, x, y, cDark);
+  };
+
+  const cross = (stick, tip, leaf) => {
+    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) paintTex(data, x, y, [0, 0, 0], 0);
+    for (let y = 0; y < size; y++) for (let x = 6; x < 10; x++) {
+      paintTex(data, x, y, y <= 4 ? tip : stick, 255);
+    }
+    for (let x = 2; x < 14; x++) {
+      if (rng() < 0.55) paintTex(data, x, Math.floor(size / 2), leaf, 255);
+      if (rng() < 0.45) paintTex(data, x, 13, leaf, 255);
+    }
+  };
+
+  const dirFor = {
+    planks: [130, 104, 66], planksSide: [126, 98, 62],
+  };
+
+  // ---- face-specific skins -------------------------------------------------
+  if (short === 'grass_block') {
+    if (face === 'top') {
+      // MC-style patchy green: 2x2 chunky tones, occasional dark patch
+      for (let cy = 0; cy < size; cy += 2) for (let cx = 0; cx < size; cx += 2) {
+        const r = rng();
+        let c = [104, 172, 58];
+        if (r < 0.16) c = [90, 152, 44];
+        else if (r > 0.86) c = [124, 196, 66];
+        const k = 0.9 + rng() * 0.2;
+        for (let y = cy; y < Math.min(size, cy + 2); y++) {
+          for (let x = cx; x < Math.min(size, cx + 2); x++) paintTex(data, x, y, shade(c, k));
+        }
+      }
+    } else if (face === 'side') {
+      speck([110, 82, 54], 0.2, 0.08, 0.06);
+      for (let x = 0; x < size; x++) {
+        const edge = 3 + Math.floor(rng() * 3);
+        for (let y = 0; y < edge; y++) {
+          const g = rng() < 0.68 ? [92, 158, 56] : [104, 168, 60];
+          paintTex(data, x, y, g);
+        }
+      }
+    } else speck([110, 82, 54], 0.2, 0.08, 0.06);
+    return data;
+  }
+
+  if (short === 'grass' || short === 'moss_block' || short === 'patchy_moss' || short === 'snow_grass') {
+    speck([106, 172, 58], 0.16, 0.08, 0.08);
+    if (short === 'moss_block') {
+      for (let i = 0; i < 14; i++) {
+        const x = Math.floor(rng() * size), y = Math.floor(rng() * size);
+        paintTex(data, x, y, [86, 108, 52]);
+      }
+    }
+    return data;
+  }
+  if (short === 'mycelium' || short === 'podzol') {
+    if (short === 'podzol') speck([86, 60, 36], 0.2, 0.08, 0.06);
+    else speck([96, 80, 90], 0.16, 0.08, 0.08);
+    return data;
+  }
+
+  if (/_log$/.test(short) && !/_planks|_log_cross|stripped/.test(short)) {
+    if (face !== 'side') {
+      const ringsBase = short.startsWith('birch') ? [188, 186, 180] : short.startsWith('spruce') ? [64, 52, 42] : short.startsWith('jungle') ? [96, 74, 48] : [92, 70, 50];
+      rings(shade(ringsBase, 0.82), [48, 36, 26], shade(ringsBase, 1.1));
+      return data;
+    }
+    const sideBase = short.startsWith('birch') ? [186, 184, 180] : short.startsWith('spruce') ? [74, 58, 44] : short.startsWith('jungle') ? [96, 74, 48] : [104, 78, 52];
+    for (let x = 0; x < size; x++) {
+      const k = 0.76 + rng() * 0.36;
+      const band = 0.72 + 0.5 * Math.abs(Math.sin(x * 1.1 + rng() * 0.3));
+      for (let y = 0; y < size; y++) {
+        paintTex(data, x, y, shade(sideBase, k * band));
+      }
+    }
+    if (short.startsWith('birch')) {
+      for (let i = 0; i < 9; i++) {
+        const y = Math.floor(rng() * size);
+        for (let x = 0; x < size; x++) paintTex(data, x, y, [24, 22, 20]);
+      }
+    }
+    return data;
+  }
+
+  const NAMED = {
+    stone: () => speck([128, 128, 130], 0.10, 0.05, 0.05),
+    cobblestone: () => cells([110, 110, 114], [56, 56, 60], 4),
+    stone_bricks: () => bricks([120, 118, 114], [62, 60, 58], 4, 2),
+    bricks: () => bricks([152, 74, 58], [96, 88, 82], 4, 2),
+    dirt: () => {
+      speck([108, 76, 48], 0.16, 0.05, 0.05);
+      for (let i = 0; i < 8; i++) {
+        const x = Math.floor(rng() * (size - 2)), y = Math.floor(rng() * (size - 2));
+        for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) {
+          paintTex(data, x + dx, y + dy, shade([86, 58, 36], 0.8 + rng() * 0.4));
+        }
+      }
+    },
+    gravel: () => {
+      for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+        const r = rng();
+        const base = r < 0.3 ? [116, 112, 106] : r < 0.62 ? [138, 132, 118] : r < 0.82 ? [94, 90, 84] : [132, 120, 102];
+        paintTex(data, x, y, shade(base, 0.7 + rng() * 0.6));
+      }
+    },
+    sand: () => speck([222, 202, 152], 0.12, 0.03, 0.03),
+    snow: () => speck([228, 236, 240], 0.06, 0, 0.04),
+    snow_block: () => speck([228, 236, 240], 0.06, 0, 0.04),
+    ice: () => {
+      for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+        paintTex(data, x, y, [186, 220, 236], 150 + Math.floor(rng() * 90));
+      }
+      paintTex(data, 3, 3, [255, 255, 255], 230);
+      paintTex(data, 11, 9, [255, 255, 255], 205);
+    },
+    glass: () => {
+      for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+        const border = x === 0 || y === 0 || x === size - 1 || y === size - 1;
+        paintTex(data, x, y, [226, 240, 248], border ? 185 : 96);
+      }
+      paintTex(data, 2, 2, [255, 255, 255], 230); paintTex(data, 3, 3, [255, 255, 255], 220);
+      paintTex(data, 4, 4, [255, 255, 255], 200);
+    },
+    water: () => {
+      for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+        const wave = y % 5 === 2 ? 1.35 : 1;
+        const k = (0.9 + 0.2 * rng()) * wave;
+        paintTex(data, x, y, [48 * k, 112 * k, 190 * k], 215);
+      }
+    },
+    lava: () => {
+      for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+        const k = 0.7 + rng() * 0.6;
+        paintTex(data, x, y, [188 * k, 62 * k, 18 * k]);
+      }
+      for (let i = 0; i < 15; i++) {
+        const x = Math.floor(rng() * size), y = Math.floor(rng() * size);
+        paintTex(data, x, y, [255, 178, 60]);
+        if (rng() < 0.5) paintTex(data, Math.min(size - 1, x + 1), y, [255, 208, 96]);
+        if (rng() < 0.4) paintTex(data, x, Math.min(size - 1, y + 1), [255, 208, 96]);
+      }
+    },
+    glowstone: () => {
+      for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+        paintTex(data, x, y, [178 * (0.82 + rng() * 0.3), 148 * (0.82 + rng() * 0.3), 70 * (0.82 + rng() * 0.3)]);
+      }
+      for (let i = 0; i < 16; i++) {
+        const x = Math.floor(rng() * size), y = Math.floor(rng() * size);
+        paintTex(data, x, y, [246, 226, 140]);
+        if (rng() < 0.6) paintTex(data, Math.min(size - 1, x + 1), y, [246, 226, 140]);
+        if (rng() < 0.4) paintTex(data, x, Math.min(size - 1, y + 1), [252, 236, 170]);
+      }
+    },
+    torch: () => cross([86, 58, 36], [255, 196, 84], [120, 84, 40]),
+    fern: () => cross([106, 142, 66], [120, 158, 72], [86, 124, 58]),
+    tall_grass: () => cross([116, 156, 68], [136, 178, 80], [96, 146, 62]),
+    vine: () => cross([92, 122, 56], [106, 138, 62], [88, 112, 52]),
+    dead_bush: () => cross([70, 50, 34], [92, 70, 42], [66, 50, 36]),
+    oak_fence: () => planks([130, 104, 66], 1, [72, 56, 40], false),
+    spruce_fence: () => planks([92, 74, 54], 1, [56, 44, 32], false),
+    birch_fence: () => planks([200, 198, 194], 1, [120, 118, 112], false),
+    jungle_fence: () => planks([134, 106, 58], 1, [82, 62, 36], false),
+    flower: () => cross([96, 124, 58], [230, 160, 180], [88, 118, 54]),
+    pink_petals: () => cross([238, 152, 172], [250, 176, 190], [222, 132, 152]),
+    tnt: () => {
+      speck([190, 168, 118], 0.1, 0.02, 0.02);
+      for (let y = 5; y < 9; y++) for (let x = 0; x < size; x++) paintTex(data, x, y, [40, 28, 26]);
+      for (let x = 5; x < 9; x++) for (let y = 0; y < size; y++) paintTex(data, x, y, [40, 28, 26]);
+      paintTex(data, 6, 6, [200, 40, 24]); paintTex(data, 9, 9, [200, 40, 24]);
+    },
+    chest: () => {
+      planks([136, 106, 66], 4, [88, 66, 40], false);
+      for (let y = 6; y < 10; y++) for (let x = 0; x < size; x++) paintTex(data, x, y, [56, 38, 24]);
+      for (let y = 7; y < 9; y++) for (let x = 6; x < 10; x++) paintTex(data, x, y, [220, 186, 84]);
+    },
+    crafting_table: () => {
+      planks([138, 104, 62], 4, [88, 66, 40], true);
+      for (let y = 4; y < 12; y++) for (let x = 4; x < 12; x++) {
+        if (x === 7 || x === 8 || y === 7 || y === 8) paintTex(data, x, y, [64, 46, 28]);
+      }
+    },
+    ender_chest: () => speck([54, 50, 44], 0.12, 0.06, 0.06),
+    nether_rack: () => speck([128, 58, 48], 0.18, 0.08, 0.08),
+    purpur_block: () => speck([166, 126, 188], 0.14, 0.06, 0.06),
+    amethyst_block: () => speck([152, 118, 196], 0.14, 0.06, 0.06),
+  };
+
+  if (NAMED[short]) { NAMED[short](); return data; }
+
+  // planks (wood) family
+  if (/_planks$/.test(short)) {
+    const base = short.startsWith('birch') ? [200, 198, 194] : short.startsWith('spruce') ? [92, 74, 54] : short.startsWith('jungle') ? [134, 106, 58] : [150, 120, 82];
+    planks(base, 4, shade(base, 0.48), true);
+    return data;
+  }
+
+  // log stairs: wood planks
+  if (/_stairs$/.test(short)) {
+    const base = short.startsWith('birch') ? [200, 198, 194] : short.startsWith('spruce') ? [92, 74, 54] : short.startsWith('jungle') ? [134, 106, 58] : [150, 120, 82];
+    planks(base, 4, shade(base, 0.48), true);
+    return data;
+  }
+
+  // wool by colour
+  if (/_wool$/.test(short)) {
+    const palette = { white: [220, 220, 224], light_gray: [178, 178, 186], gray: [108, 108, 116], black: [38, 38, 44], red: [208, 58, 58], orange: [232, 128, 40], yellow: [238, 216, 62], green: [76, 158, 46], blue: [58, 86, 208], purple: [158, 64, 200], pink: [236, 140, 200], cyan: [62, 190, 170], lime: [120, 210, 54], brown: [122, 82, 54] };
+    const base = palette[short.replace('_wool', '')] || [228, 228, 230];
+    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+      const checker = ((x >> 1) + (y >> 1)) % 2 === 0;
+      const k = (checker ? 1.06 : 0.94) * (0.92 + rng() * 0.16);
+      paintTex(data, x, y, shade(base, k));
+    }
+    return data;
+  }
+
+  // leaves
+  if (/_leaves$/.test(short) || /_roots$/.test(short)) {
+    const base = short === 'spruce_leaves' ? [54, 82, 44] : short === 'jungle_leaves' ? [58, 104, 36] : short === 'birch_leaves' ? [104, 142, 66] : [70, 118, 44];
+    speck(base, 0.22, 0.16, 0.1);
+    for (let i = 0; i < 12; i++) {
+      const x = Math.floor(rng() * (size - 3)), y = Math.floor(rng() * (size - 3));
+      const w = Math.floor(1 + rng() * 3), h = Math.floor(1 + rng() * 3);
+      for (let dy = 0; dy < h; dy++) for (let dx = 0; dx < w; dx++) {
+        paintTex(data, x + dx, y + dy, shade(base, 0.55));
+      }
+    }
+    return data;
+  }
+
+  // waterlogged/other cross-leaves
+  if (short === 'waterlogged_oak_log') {
+    NAMED.water();
+    return data;
+  }
+
+  // default: stone-ish speckle using the block's tint colour
+  let base = [128, 128, 128];
+  try {
+    const idx = blocks.names.indexOf(name);
+    if (idx >= 0 && blocks.colors[idx]) base = [blocks.colors[idx][0], blocks.colors[idx][1], blocks.colors[idx][2]];
+  } catch (e) { /* names not ready */ }
+  speck(base, 0.18, 0.08, 0.08);
+  return data;
+}
+
+/// Assign an atlas slot to a (name, face) pair, generating it on first use.
+/// Returns 0 (a valid but empty slot) if the atlas is full — a non-fatal
+/// degradation.
+function textureSlotFor(name, face) {
+  const key = name + ':' + face;
+  const cached = textureSlotCache.get(key);
+  if (cached !== undefined) return cached;
+  const data = makeTexture(name, face);
+  if (atlasSlots >= SLOTS_PER_ATLAS) return 0;
+  const slot = atlasSlots++;
+  textureSlotCache.set(key, slot);
+  const sx = (slot % SLOTS_PER_ROW) * TEX_SIZE;
+  const sy = Math.floor(slot / SLOTS_PER_ROW) * TEX_SIZE;
+  atlasCtx.putImageData(new ImageData(data, TEX_SIZE, TEX_SIZE), sx, sy);
+  return slot;
+}
+
+/// Generic slot allocator for procedurally generated skins (entities).
+function textureSlotFromImage(key, data) {
+  const cached = textureSlotCache.get(key);
+  if (cached !== undefined) return cached;
+  if (atlasSlots >= SLOTS_PER_ATLAS) return 0;
+  const slot = atlasSlots++;
+  textureSlotCache.set(key, slot);
+  const sx = (slot % SLOTS_PER_ROW) * TEX_SIZE;
+  const sy = Math.floor(slot / SLOTS_PER_ROW) * TEX_SIZE;
+  atlasCtx.putImageData(new ImageData(data, TEX_SIZE, TEX_SIZE), sx, sy);
+  atlasDirty = true;
+  return slot;
+}
+
+/// How many textures have been drawn into the atlas.
+function textureCount() { return atlasSlots; }
+
 // ------------------------------------------------------------------ the tables
 const SHAPE = {
   AIR: 0, CUBE: 1, SLAB: 2, STAIRS: 3, CROSS: 4, LIQUID: 5, FLAT: 6, FENCE: 7,
@@ -63,10 +478,11 @@ const STATE = {
   shape: null,      // Uint8Array
   boxes: null,      // Array<Array<[x0,y0,z0,x1,y1,z1]>>
   opaque: null,     // Uint8Array (1 = full opaque cube)
-  transparent: null,// Uint8Array (1 = draw in the translucent pass)
-  rgbTop: null,     // Float32Array *3
-  rgbSide: null,
-  rgbBottom: null,
+  transparent: null,// Uint8Array (1 = draw in the blended pass)
+  cutout: null,     // Uint8Array (1 = draw in the cutout pass, no blending)
+  texTop: null,     // Uint16Array — atlas slot of the top face
+  texSide: null,    // Uint16Array — atlas slot of the side face
+  texBot: null,     // Uint16Array — atlas slot of the bottom face
 };
 
 function buildStateTables() {
@@ -74,9 +490,10 @@ function buildStateTables() {
   const shape = new Uint8Array(count);
   const opaque = new Uint8Array(count);
   const transparent = new Uint8Array(count);
-  const top = new Float32Array(count * 3);
-  const side = new Float32Array(count * 3);
-  const bottom = new Float32Array(count * 3);
+  const cutout = new Uint8Array(count);
+  const top = new Uint16Array(count);
+  const side = new Uint16Array(count);
+  const bottom = new Uint16Array(count);
   const boxes = new Array(count);
 
   for (let id = 0; id < count; id++) {
@@ -84,33 +501,25 @@ function buildStateTables() {
     const flags = blocks.flagsOfState[id];
     const props = blocks.propsOfState[id];
     const name = blocks.names[blocks.nameOfState[id]];
-    const color = blocks.colors[blocks.nameOfState[id]] || [128, 128, 128, 0];
 
     shape[id] = sh;
     opaque[id] = sh === SHAPE.CUBE && (flags & FLAG_OPAQUE) !== 0 ? 1 : 0;
+    const isCross = sh === SHAPE.CROSS;
+    const isFoliage = sh === SHAPE.CROSS || /leaves/.test(name);
+    cutout[id] = isFoliage ? 1 : 0;
     transparent[id] =
       (flags & FLAG_WATER) !== 0 ||
       sh === SHAPE.LIQUID ||
-      (!(flags & FLAG_OPAQUE) && /glass|ice|leaves|water|slime|honey/.test(name))
+      (!(flags & FLAG_OPAQUE) && /glass|ice|slime|honey/.test(name))
         ? 1
         : 0;
 
-    let r = color[0] / 255, g = color[1] / 255, b = color[2] / 255;
-    if (color[3]) {
-      const kind = tintKind(name);
-      if (kind === 'foliage') { r *= 1.05; g *= 1.28; b *= 0.62; }
-      else if (kind === 'water') { r *= 0.55; g *= 0.85; b *= 1.55; }
-    }
-    const tint = tintOf(name);
-    const pick = (key) => {
-      if (tint && tint[key]) return tint[key];
-      if (tint && tint.top && key !== 'top') return tint.top;
-      return [r, g, b];
-    };
-    const t = pick('top'), s2 = pick('side'), bo = tint && tint.bottom ? tint.bottom : s2;
-    top[id * 3] = t[0]; top[id * 3 + 1] = t[1]; top[id * 3 + 2] = t[2];
-    side[id * 3] = s2[0]; side[id * 3 + 1] = s2[1]; side[id * 3 + 2] = s2[2];
-    bottom[id * 3] = bo[0]; bottom[id * 3 + 1] = bo[1]; bottom[id * 3 + 2] = bo[2];
+    // 4th byte of the name colour is the "tint" flag: the texture already
+    // carries the block's identity, so there is no per-vertex colour to
+    // bake — just three atlas slots (top / side / bottom).
+    top[id] = textureSlotFor(name, 'top');
+    side[id] = textureSlotFor(name, 'side');
+    bottom[id] = textureSlotFor(name, 'bottom');
 
     boxes[id] = boxOf(sh, props);
   }
@@ -118,10 +527,12 @@ function buildStateTables() {
   STATE.shape = shape;
   STATE.opaque = opaque;
   STATE.transparent = transparent;
-  STATE.rgbTop = top;
-  STATE.rgbSide = side;
-  STATE.rgbBottom = bottom;
+  STATE.cutout = cutout;
+  STATE.texTop = top;
+  STATE.texSide = side;
+  STATE.texBot = bottom;
   STATE.boxes = boxes;
+  buildAtlasGL();
 }
 
 function decodeBlockTable(buffer) {
@@ -171,51 +582,6 @@ const stateName = (id) => (id >= 0 && id < blocks.count ? blocks.names[blocks.na
 const stateShape = (id) => (id >= 0 && id < blocks.count ? blocks.shapeOfState[id] : SHAPE.AIR);
 const stateFlags = (id) => (id >= 0 && id < blocks.count ? blocks.flagsOfState[id] : 0);
 const stateProps = (id) => (id >= 0 && id < blocks.count ? blocks.propsOfState[id] : 0);
-// A few blocks read badly as their texture average (grass looks like mud), so
-// give them hand-picked per-face colours, in sRGB 0..1.
-const FACE_TINTS = {
-  grass_block: { top: [0.47, 0.73, 0.34], side: [0.51, 0.41, 0.27] },
-  grass: { top: [0.44, 0.70, 0.32] },
-  fern: { top: [0.40, 0.66, 0.30] },
-  tall_grass: { top: [0.44, 0.70, 0.32] },
-  oak_leaves: { top: [0.35, 0.54, 0.22] },
-  jungle_leaves: { top: [0.30, 0.53, 0.18] },
-  birch_leaves: { top: [0.47, 0.62, 0.30] },
-  spruce_leaves: { top: [0.27, 0.42, 0.24] },
-  water: { top: [0.25, 0.42, 0.83], side: [0.20, 0.35, 0.75] },
-  lava: { top: [0.92, 0.53, 0.13], side: [0.86, 0.44, 0.10] },
-  mycelium: { top: [0.55, 0.46, 0.54] },
-  podzol: { top: [0.42, 0.29, 0.15] },
-  sugar_cane: { top: [0.55, 0.75, 0.42] },
-  vine: { top: [0.30, 0.48, 0.20] },
-  lily_pad: { top: [0.30, 0.52, 0.22] },
-  redstone_wire: { top: [0.70, 0.10, 0.08] },
-  netherrack: { top: [0.53, 0.26, 0.26] },
-};
-
-// Vanilla stores grass/leaves/water as greyscale textures plus a tint flag; the
-// biome colour is applied at runtime.  Approximate it with fixed tints.
-const TINT_COLORS = {
-  foliage: [0.62, 0.86, 0.44],
-  water: [0.32, 0.50, 0.92],
-};
-
-function tintKind(name) {
-  const short = name.replace(/^minecraft:/, '');
-  if (/water|bubble/.test(short)) return 'water';
-  if (/leaves|vine|grass|fern|lily_pad|sugar_cane|moss|azalea|pink_petals/.test(short)) return 'foliage';
-  return null;
-}
-
-function tintOf(name) {
-  return FACE_TINTS[name] || FACE_TINTS[name.replace(/^minecraft:/, '')] || null;
-}
-
-const stateColor = (id) => {
-  const name = blocks.nameOfState[Math.max(0, Math.min(id, blocks.count - 1))];
-  return blocks.colors[name] || [128, 128, 128, 0];
-};
-
 // ---------------------------------------------------------------- world access
 function decodeSection(sec) {
   if (sec.decoded) return sec.decoded;
@@ -388,34 +754,44 @@ const FACES = [
 const QUAD_ORDER = [0, 1, 2, 0, 2, 3];
 
 class Geo {
-  constructor() { this.solid = []; this.trans = []; }
+  constructor() { this.solid = []; this.trans = []; this.cutout = []; }
 
   /// Emit one axis-aligned face of a box.  Vertex layout: position (3),
-  /// colour (3), normal (3) — 9 floats, matching the shader attributes.
-  face(target, x, y, z, box, f, r, g, b, shade) {
+  /// uv (2), atlas slot (1), normal (3), shade (1) — 10 floats.
+  face(target, x, y, z, box, f, slot, shade) {
     const x0 = box[0], y0 = box[1], z0 = box[2];
     const x1 = box[3], y1 = box[4], z1 = box[5];
     const n = f.n, v = f.v;
-    const rr = r * shade, gg = g * shade, bb = b * shade;
     for (let k = 0; k < 6; k++) {
       const c = v[QUAD_ORDER[k]];
+      const uv = faceUv(f.axis, c);
       target.push(
         x + (c[0] ? x1 : x0),
         y + (c[1] ? y1 : y0),
         z + (c[2] ? z1 : z0),
-        rr, gg, bb, n[0], n[1], n[2],
+        uv[0], uv[1], slot, n[0], n[1], n[2], shade,
       );
     }
   }
 
   /// Emit an arbitrary quad (used by crossed plant sprites).
-  quad(target, x, y, z, v, r, g, b, shade, n) {
-    const rr = r * shade, gg = g * shade, bb = b * shade;
+  quad(target, x, y, z, v, slot, shade, n) {
     for (let k = 0; k < 6; k++) {
       const c = v[QUAD_ORDER[k]];
-      target.push(x + c[0], y + c[1], z + c[2], rr, gg, bb, n[0], n[1], n[2]);
+      target.push(
+        x + c[0], y + c[1], z + c[2],
+        c[0], c[1], slot, n[0], n[1], n[2], shade,
+      );
     }
   }
+}
+
+/// Map a face-axis + local vertex corner to face UVs: top/bottom run across
+/// x and z, x-faces run across z and y, z-faces run across x and y.
+function faceUv(axis, c) {
+  if (axis === 1) return [c[0], c[2]];
+  if (axis === 0) return [c[2], c[1]];
+  return [c[0], c[1]];
 }
 
 function boxOf(shape, props) {
@@ -465,8 +841,9 @@ function meshChunk(cx, cz) {
   const geo = new Geo();
   const bx = cx * CHUNK, bz = cz * CHUNK;
   const air = blocks.airState;
-  const shapeOf = STATE.shape, opaqueOf = STATE.opaque, transOf = STATE.transparent;
-  const rgbTop = STATE.rgbTop, rgbSide = STATE.rgbSide, rgbBottom = STATE.rgbBottom;
+  const shapeOf = STATE.shape, opaqueOf = STATE.opaque;
+  const transparentOf = STATE.transparent, cutoutOf = STATE.cutout;
+  const topTex = STATE.texTop, sideTex = STATE.texSide, botTex = STATE.texBot;
   const boxesOf = STATE.boxes;
 
   for (const [sy, sec] of chunk.secs) {
@@ -482,19 +859,16 @@ function meshChunk(cx, cz) {
       const lx = i & 15, lz = (i >> 4) & 15, ly = i >> 8;
       const x = bx + lx, y = baseY + ly, z = bz + lz;
       const jitter = 0.94 + 0.12 * hash3(x, y, z);
-      const transparent = transOf[state] === 1;
-      const target = transparent ? geo.trans : geo.solid;
-      const s3 = state * 3;
-      const topR = rgbTop[s3], topG = rgbTop[s3 + 1], topB = rgbTop[s3 + 2];
-      const sideR = rgbSide[s3], sideG = rgbSide[s3 + 1], sideB = rgbSide[s3 + 2];
-      const botR = rgbBottom[s3], botG = rgbBottom[s3 + 1], botB = rgbBottom[s3 + 2];
+      const isCutout = cutoutOf[state] === 1;
+      const transparent = transparentOf[state] === 1;
+      const target = isCutout ? geo.cutout : transparent ? geo.trans : geo.solid;
 
       if (shape === SHAPE.CROSS) {
-        const rr = topR * jitter, gg = topG * jitter, bb = topB * jitter;
-        geo.quad(target, x, y, z, CROSS_A, rr, gg, bb, 0.95, NORMAL_Z);
-        geo.quad(target, x, y, z, CROSS_B, rr, gg, bb, 0.95, NORMAL_Z);
-        geo.quad(target, x, y, z, CROSS_A_BACK, rr, gg, bb, 0.88, NORMAL_Z_BACK);
-        geo.quad(target, x, y, z, CROSS_B_BACK, rr, gg, bb, 0.88, NORMAL_Z_BACK);
+        const slot = sideTex[state];
+        geo.quad(target, x, y, z, CROSS_A, slot, 0.96 * jitter, NORMAL_Z);
+        geo.quad(target, x, y, z, CROSS_B, slot, 0.96 * jitter, NORMAL_Z);
+        geo.quad(target, x, y, z, CROSS_A_BACK, slot, 0.88 * jitter, NORMAL_Z_BACK);
+        geo.quad(target, x, y, z, CROSS_B_BACK, slot, 0.88 * jitter, NORMAL_Z_BACK);
         continue;
       }
 
@@ -517,18 +891,18 @@ function meshChunk(cx, cz) {
             else if (face.axis === 1 && ly > 0 && ly < 15) neighbour = data[i + (face.n[1] << 8)];
             else if (face.axis === 2 && lz > 0 && lz < 15) neighbour = data[i + (face.n[2] << 4)];
             else neighbour = blockAt(x + face.n[0], y + face.n[1], z + face.n[2]);
-            if (opaqueOf[neighbour] === 1 || (neighbour === state && !transparent)) continue;
+            if (opaqueOf[neighbour] === 1 || (neighbour === state && !transparent && !isCutout)) continue;
           }
           const shade = face.shade * jitter;
-          if (fi === 0) geo.face(target, x, y, z, box, face, topR, topG, topB, shade);
-          else if (fi === 1) geo.face(target, x, y, z, box, face, botR, botG, botB, shade);
-          else geo.face(target, x, y, z, box, face, sideR, sideG, sideB, shade);
+          const slot = fi === 0 ? topTex[state] : fi === 1 ? botTex[state] : sideTex[state];
+          geo.face(target, x, y, z, box, face, slot, shade);
         }
       }
     }
   }
   return {
     solid: new Float32Array(geo.solid),
+    cutout: new Float32Array(geo.cutout),
     trans: new Float32Array(geo.trans),
   };
 }
@@ -539,65 +913,101 @@ const gl = canvas.getContext('webgl2', { antialias: true, alpha: false });
 
 const VERTEX_SHADER = `#version 300 es
 in vec3 aPos;
-in vec3 aColor;
+in vec2 aUv;
+in float aTex;
 in vec3 aNormal;
+in float aShade;
 uniform mat4 uViewProj;
 uniform vec3 uEye;
-out vec3 vColor;
-out vec3 vWorld;
 out vec3 vNormal;
 out float vDist;
+out vec2 vUv;
+out float vTex;
+out float vShade;
+out vec3 vWorld;
 void main() {
-  vColor = aColor;
-  vWorld = aPos;
   vNormal = aNormal;
+  vUv = aUv;
+  vTex = aTex;
+  vShade = aShade;
+  vWorld = aPos;
   vDist = length(aPos - uEye);
   gl_Position = uViewProj * vec4(aPos, 1.0);
 }`;
 
-// 16 "texels" per block, hashed per texel: a stand-in for the vanilla texture
-// atlas, cheap enough to run without any texture uploads.
-const GRAIN = `
-float grain(vec3 world, vec3 normal) {
-  vec3 n = abs(normal);
-  vec2 face = n.x > 0.5 ? world.zy : (n.y > 0.5 ? world.xz : world.xy);
-  vec2 texel = floor(face * 16.0);
-  float h = fract(sin(dot(texel, vec2(12.9898, 78.233))) * 43758.5453);
-  return 0.92 + 0.16 * h;
-}`;
-
 const FRAGMENT_SHADER = `#version 300 es
 precision highp float;
-in vec3 vColor;
-in vec3 vWorld;
-in vec3 vNormal;
-in float vDist;
+uniform sampler2D uAtlas;
 uniform vec3 uFog;
 uniform float uFogNear;
 uniform float uFogFar;
+uniform vec3 uLight;
+in vec3 vNormal;
+in float vDist;
+in vec2 vUv;
+in float vTex;
+in float vShade;
+in vec3 vWorld;
 out vec4 outColor;
-${GRAIN}
 void main() {
-  vec3 base = vColor * grain(vWorld, vNormal);
+  float slot = floor(vTex);
+  vec2 uv = (vec2(slot - floor(slot / 32.0) * 32.0, floor(slot / 32.0)) * 16.0 + vec2(vUv.x * 15.0 + 0.5, (1.0 - vUv.y) * 15.0 + 0.5)) / 512.0;
+  vec4 tex = texture(uAtlas, uv);
   float fog = clamp((vDist - uFogNear) / (uFogFar - uFogNear), 0.0, 1.0);
+  vec3 base = tex.rgb * vShade * uLight;
+  outColor = vec4(mix(base, uFog, fog * fog), 1.0);
+}`;
+
+const FRAGMENT_SHADER_CUTOUT = `#version 300 es
+precision highp float;
+uniform sampler2D uAtlas;
+uniform vec3 uFog;
+uniform float uFogNear;
+uniform float uFogFar;
+uniform vec3 uLight;
+in vec3 vNormal;
+in float vDist;
+in vec2 vUv;
+in float vTex;
+in float vShade;
+in vec3 vWorld;
+out vec4 outColor;
+void main() {
+  float slot = floor(vTex);
+  vec2 uv = (vec2(slot - floor(slot / 32.0) * 32.0, floor(slot / 32.0)) * 16.0 + vec2(vUv.x * 15.0 + 0.5, (1.0 - vUv.y) * 15.0 + 0.5)) / 512.0;
+  vec4 tex = texture(uAtlas, uv);
+  if (tex.a < 0.5) discard;
+  float fog = clamp((vDist - uFogNear) / (uFogFar - uFogNear), 0.0, 1.0);
+  vec3 base = tex.rgb * vShade * uLight;
   outColor = vec4(mix(base, uFog, fog * fog), 1.0);
 }`;
 
 const FRAGMENT_SHADER_ALPHA = `#version 300 es
 precision highp float;
-in vec3 vColor;
-in vec3 vWorld;
-in vec3 vNormal;
-in float vDist;
+uniform sampler2D uAtlas;
 uniform vec3 uFog;
 uniform float uFogNear;
 uniform float uFogFar;
+uniform vec3 uLight;
+uniform float uTime;
+in vec3 vNormal;
+in float vDist;
+in vec2 vUv;
+in float vTex;
+in float vShade;
+in vec3 vWorld;
 out vec4 outColor;
-${GRAIN}
 void main() {
-  vec3 base = vColor * grain(vWorld, vNormal);
+  // water/lava shimmer: a gentle UV drift, nothing that will ever look like
+  // bobbing
+  float slot = floor(vTex);
+  vec2 uv = (vec2(slot - floor(slot / 32.0) * 32.0, floor(slot / 32.0)) * 16.0 + vec2(vUv.x * 15.0 + 0.5, (1.0 - vUv.y) * 15.0 + 0.5)) / 512.0;
+  uv.x += sin(uTime * 1.4 + vWorld.x * 2.1 + vWorld.z * 1.7) * 0.012;
+  uv.y += cos(uTime * 1.1 + vWorld.x * 1.3 - vWorld.z * 1.9) * 0.012;
+  vec4 tex = texture(uAtlas, uv);
   float fog = clamp((vDist - uFogNear) / (uFogFar - uFogNear), 0.0, 1.0);
-  outColor = vec4(mix(base, uFog, fog * fog), 0.72);
+  vec3 base = tex.rgb * vShade * uLight;
+  outColor = vec4(mix(base, uFog, fog * fog), tex.a * 0.92);
 }`;
 
 function compile(type, source) {
@@ -610,28 +1020,38 @@ function compile(type, source) {
   return shader;
 }
 
-function makeProgram(fragment) {
+function makeProgram(fragment, uniforms) {
   const program = gl.createProgram();
   gl.attachShader(program, compile(gl.VERTEX_SHADER, VERTEX_SHADER));
   gl.attachShader(program, compile(gl.FRAGMENT_SHADER, fragment));
   gl.bindAttribLocation(program, 0, 'aPos');
-  gl.bindAttribLocation(program, 1, 'aColor');
-  gl.bindAttribLocation(program, 2, 'aNormal');
+  gl.bindAttribLocation(program, 1, 'aUv');
+  gl.bindAttribLocation(program, 2, 'aTex');
+  gl.bindAttribLocation(program, 3, 'aNormal');
+  gl.bindAttribLocation(program, 4, 'aShade');
   gl.linkProgram(program);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
     throw new Error(gl.getProgramInfoLog(program) || 'link failed');
   }
-  return {
+  const out = {
     program,
     aPos: gl.getAttribLocation(program, 'aPos'),
-    aColor: gl.getAttribLocation(program, 'aColor'),
+    aUv: gl.getAttribLocation(program, 'aUv'),
+    aTex: gl.getAttribLocation(program, 'aTex'),
     aNormal: gl.getAttribLocation(program, 'aNormal'),
+    aShade: gl.getAttribLocation(program, 'aShade'),
     uViewProj: gl.getUniformLocation(program, 'uViewProj'),
     uEye: gl.getUniformLocation(program, 'uEye'),
     uFog: gl.getUniformLocation(program, 'uFog'),
     uFogNear: gl.getUniformLocation(program, 'uFogNear'),
     uFogFar: gl.getUniformLocation(program, 'uFogFar'),
+    uLight: gl.getUniformLocation(program, 'uLight'),
+    uAtlas: gl.getUniformLocation(program, 'uAtlas'),
   };
+  for (const name of uniforms || []) {
+    out['u' + name[0].toUpperCase() + name.slice(1)] = gl.getUniformLocation(program, 'u' + name);
+  }
+  return out;
 }
 
 const SKY_VERTEX = `#version 300 es
@@ -648,17 +1068,54 @@ in vec2 vNdc;
 uniform vec3 uRight;
 uniform vec3 uUp;
 uniform vec3 uForward;
+uniform vec3 uSun;
+uniform vec3 uMoon;
 uniform float uTanHalfFov;
 uniform float uAspect;
-uniform vec3 uHorizon;
-uniform vec3 uZenith;
+uniform float uNight;
+uniform float uTime;
 out vec4 outColor;
+
+float hash3(vec3 p) {
+  p = fract(p * vec3(0.1031, 0.1134, 0.0378));
+  p += dot(p, p.yzx + 33.33);
+  return fract((p.x + p.y) * p.z);
+}
+
 void main() {
   vec3 dir = normalize(uForward + uRight * (vNdc.x * uAspect * uTanHalfFov) + uUp * (vNdc.y * uTanHalfFov));
-  float t = clamp(dir.y * 1.6 + 0.12, 0.0, 1.0);
-  outColor = vec4(mix(uHorizon, uZenith, t), 1.0);
-}`;
+  float t = clamp(dir.y * 1.7 + 0.12, 0.0, 1.0);
+  vec3 horizon = mix(vec3(0.07, 0.09, 0.17), vec3(0.60, 0.74, 0.90), 1.0 - uNight);
+  vec3 zenith  = mix(vec3(0.01, 0.02, 0.07), vec3(0.21, 0.43, 0.85), 1.0 - uNight);
+  vec3 base = mix(horizon, zenith, t);
 
+  // sun: a small hard disc plus a warm glow that follows it down at dusk
+  float sunD = max(dot(dir, uSun), 0.0);
+  base += vec3(1.0, 0.82, 0.45) * smoothstep(0.9985, 0.9997, sunD) * (1.0 - uNight) * 1.3;
+  base += vec3(1.0, 0.75, 0.40) * pow(sunD, 8.0) * (1.0 - uNight) * 0.32;
+
+  // moon at night: crisp disc + soft blue halo
+  float moonD = max(dot(dir, uMoon), 0.0);
+  base += vec3(0.92, 0.95, 1.0) * smoothstep(0.9985, 0.9993, moonD) * uNight * 1.2;
+  base += vec3(0.55, 0.68, 0.92) * pow(moonD, 42.0) * uNight * 0.28;
+
+  // stars: 3D-grid hash, only in the upper half of the sky
+  if (uNight > 0.05 && dir.y > -0.02) {
+    vec3 sd = normalize(dir);
+    vec3 cell = floor(sd * 20.0);
+    float h = hash3(cell);
+    if (h > 0.86) {
+      vec3 center = normalize(cell + vec3(0.5));
+      float d = length(sd - center);
+      float star = smoothstep(0.07, 0.0, d);
+      float twinkle = 0.55 + 0.45 * sin(uTime * (1.6 + h * 3.0) + h * 40.0);
+      float bright = (h - 0.86) / 0.14;
+      base += vec3(0.85, 0.90, 1.0) * star * twinkle * bright * uNight;
+    }
+  }
+
+  outColor = vec4(base, 1.0);
+}`;
 
 // ---- wireframe program: the outline of the block under the crosshair
 const LINE_VERTEX = `#version 300 es
@@ -695,11 +1152,14 @@ const CUBE_EDGES = (() => {
 let lineProgram = null;
 
 let solidProgram = null;
+let cutoutProgram = null;
 let alphaProgram = null;
 let skyProgram = null;
+let atlasTexture = null;
 try {
   solidProgram = makeProgram(FRAGMENT_SHADER);
-  alphaProgram = makeProgram(FRAGMENT_SHADER_ALPHA);
+  cutoutProgram = makeProgram(FRAGMENT_SHADER_CUTOUT);
+  alphaProgram = makeProgram(FRAGMENT_SHADER_ALPHA, ['time']);
   const program = gl.createProgram();
   gl.attachShader(program, compile(gl.VERTEX_SHADER, SKY_VERTEX));
   gl.attachShader(program, compile(gl.FRAGMENT_SHADER, SKY_FRAGMENT));
@@ -722,10 +1182,12 @@ try {
     uRight: gl.getUniformLocation(program, 'uRight'),
     uUp: gl.getUniformLocation(program, 'uUp'),
     uForward: gl.getUniformLocation(program, 'uForward'),
+    uSun: gl.getUniformLocation(program, 'uSun'),
+    uMoon: gl.getUniformLocation(program, 'uMoon'),
     uTanHalfFov: gl.getUniformLocation(program, 'uTanHalfFov'),
     uAspect: gl.getUniformLocation(program, 'uAspect'),
-    uHorizon: gl.getUniformLocation(program, 'uHorizon'),
-    uZenith: gl.getUniformLocation(program, 'uZenith'),
+    uNight: gl.getUniformLocation(program, 'uNight'),
+    uTime: gl.getUniformLocation(program, 'uTime'),
   };
 
   lineProgram = (() => {
@@ -767,15 +1229,19 @@ function upload(vertices) {
   gl.bindVertexArray(vao);
   gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
   gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
-  const stride = 9 * 4;
+  const stride = 10 * 4;
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
   gl.enableVertexAttribArray(1);
-  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 3 * 4);
+  gl.vertexAttribPointer(1, 2, gl.FLOAT, false, stride, 3 * 4);
   gl.enableVertexAttribArray(2);
-  gl.vertexAttribPointer(2, 3, gl.FLOAT, false, stride, 6 * 4);
+  gl.vertexAttribPointer(2, 1, gl.FLOAT, false, stride, 5 * 4);
+  gl.enableVertexAttribArray(3);
+  gl.vertexAttribPointer(3, 3, gl.FLOAT, false, stride, 6 * 4);
+  gl.enableVertexAttribArray(4);
+  gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 9 * 4);
   gl.bindVertexArray(null);
-  return { vao, vbo, count: vertices.length / 9 };
+  return { vao, vbo, count: vertices.length / 10 };
 }
 
 function buildMesh(cx, cz) {
@@ -784,15 +1250,34 @@ function buildMesh(cx, cz) {
   if (!data) return;
   const old = meshes.get(k);
   if (old) destroyMesh(old);
-  meshes.set(k, { solid: upload(data.solid), trans: upload(data.trans), cx, cz });
+  meshes.set(k, {
+    solid: upload(data.solid),
+    cutout: upload(data.cutout),
+    trans: upload(data.trans),
+    cx, cz,
+  });
 }
 
 function destroyMesh(mesh) {
-  for (const part of [mesh.solid, mesh.trans]) {
+  for (const part of [mesh.solid, mesh.cutout, mesh.trans]) {
     if (!part) continue;
     gl.deleteBuffer(part.vbo);
     gl.deleteVertexArray(part.vao);
   }
+}
+
+// The atlas texture: built from atlasCanvas once per block-table decode and
+// again when new skin textures appear (entities).  Re-uploaded in place.
+function buildAtlasGL() {
+  if (!gl) return;
+  if (!atlasTexture) atlasTexture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, atlasTexture);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlasCanvas);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.bindTexture(gl.TEXTURE_2D, null);
 }
 
 // ------------------------------------------------------------------- matrices
@@ -993,6 +1478,9 @@ const player = {
   gamemode: 0,
   flying: false,
   onGround: false,
+  time: 0,
+  xpLevel: 0,
+  entityId: null,
   hotbar: [],
   entities: [],
   players: [],      // tab list: name, gamemode, latency, display
@@ -1013,6 +1501,9 @@ function onState(message) {
   player.hotbar = p.hotbar;
   player.entities = message.entities || [];
   player.players = message.players || [];
+  player.time = p.time ?? 0;
+  player.xpLevel = p.xp_level ?? 0;
+  player.entityId = p.entity_id ?? null;
   player.received = true;
   net.lastState = message;
 
@@ -1033,7 +1524,12 @@ function onState(message) {
       view.pitch = player.pitch;
     }
   }
+  if (typeof p.held_slot === 'number' && p.held_slot >= 0 && p.held_slot < 9) {
+    heldSlot = p.held_slot;
+  }
   updateHotbar();
+  updateStats();
+  updateTablist();
   updateDebug();
 }
 
@@ -1112,6 +1608,10 @@ window.addEventListener('keydown', (event) => {
   if (event.code === 'KeyT') { event.preventDefault(); openChat(); return; }
   if (event.code === 'KeyF') { net.send({ t: 'fly', enabled: !player.flying }); return; }
   if (event.code === 'KeyR') { net.send({ t: 'respawn' }); return; }
+  if (event.code === 'F1') { event.preventDefault(); toggleHud(); return; }
+  if (event.code === 'F3') { event.preventDefault(); toggleDebug(); return; }
+  if (event.code === 'Grave' || event.code === 'Backquote') { event.preventDefault(); togglePalette(); return; }
+  if (event.code === 'Tab') { event.preventDefault(); toggleTablist(); return; }
   if (event.code.startsWith('Digit')) {
     const slot = Number(event.code.slice(5)) - 1;
     if (slot >= 0 && slot < 9) selectSlot(slot);
@@ -1229,10 +1729,16 @@ let chatLines = 0;
 function addChat(message) {
   const line = document.createElement('div');
   line.className = 'line' + (message.overlay ? ' server' : '');
-  line.textContent = message.text;
+  if (message.name && !message.overlay) {
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = `<${message.name}> `;
+    line.appendChild(name);
+  }
+  line.appendChild(document.createTextNode(message.text || ''));
   chatLog.appendChild(line);
   chatLines += 1;
-  while (chatLines > 12) {
+  while (chatLines > 14) {
     chatLog.removeChild(chatLog.firstChild);
     chatLines -= 1;
   }
@@ -1278,12 +1784,36 @@ const PALETTE = [
   'glowstone', 'water', 'lava', 'tnt', 'crafting_table', 'chest',
 ];
 
-function colorOfName(name) {
-  const index = blocks.names.indexOf(name);
-  const color = index >= 0 ? blocks.colors[index] : null;
-  if (!color) return '#666';
-  const toHex = (v) => v.toString(16).padStart(2, '0');
-  return `#${toHex(color[0])}${toHex(color[1])}${toHex(color[2])}`;
+function slotCanvasIcon() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 34; canvas.height = 34;
+  return canvas;
+}
+
+/// Paint the top-face texture of `name` into a canvas (32x32, pixel-crisp).
+function drawSlotIcon(canvas, name) {
+  const ctx = canvas.getContext('2d');
+  const size = canvas.width;
+  ctx.clearRect(0, 0, size, size);
+  if (!name) return;
+  const slot = textureSlotFor(name, 'top');
+  const sx = (slot % SLOTS_PER_ROW) * TEX_SIZE;
+  const sy = Math.floor(slot / SLOTS_PER_ROW) * TEX_SIZE;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(atlasCanvas, sx, sy, TEX_SIZE, TEX_SIZE, 0, 0, size, size);
+}
+
+function drawPaleGenericIcon(canvas) {
+  const ctx = canvas.getContext('2d');
+  const size = canvas.width;
+  ctx.clearRect(0, 0, size, size);
+  const g = ctx.createLinearGradient(0, 0, 0, size);
+  g.addColorStop(0, '#8a93a3');
+  g.addColorStop(1, '#4c5361');
+  ctx.fillStyle = g;
+  ctx.fillRect(2, 2, size - 4, size - 4);
+  ctx.fillStyle = '#d4dae4';
+  ctx.fillRect(4, 4, size - 8, 2);
 }
 
 function buildPalette() {
@@ -1293,7 +1823,9 @@ function buildPalette() {
     button.className = 'swatchbtn';
     button.title = name;
     button.dataset.name = name;
-    button.style.background = colorOfName(name);
+    const icon = document.createElement('canvas');
+    icon.width = 22; icon.height = 22;
+    button.appendChild(icon);
     button.addEventListener('click', () => {
       slotNames[heldSlot] = name;
       net.send({ t: 'give', item: name, slot: heldSlot });
@@ -1301,6 +1833,7 @@ function buildPalette() {
       updateHotbar();
     });
     paletteEl.appendChild(button);
+    drawSlotIcon(icon, name);
   }
 }
 
@@ -1310,7 +1843,12 @@ function buildHotbar() {
     const slot = document.createElement('div');
     slot.className = 'slot' + (i === heldSlot ? ' active' : '');
     slot.dataset.slot = i;
-    slot.innerHTML = '<div class="swatch"></div><span class="count"></span>';
+    const icon = slotCanvasIcon();
+    icon.className = 'icon';
+    const count = document.createElement('span');
+    count.className = 'count';
+    slot.appendChild(icon);
+    slot.appendChild(count);
     slot.addEventListener('click', () => selectSlot(i));
     hotbarEl.appendChild(slot);
   }
@@ -1321,18 +1859,16 @@ function updateHotbar() {
     const el = hotbarEl.children[i];
     if (!el) continue;
     el.classList.toggle('active', i === heldSlot);
-    const swatch = el.querySelector('.swatch');
+    const icon = el.querySelector('.icon');
     const count = el.querySelector('.count');
-    const name = slotNames[i];
     const stack = player.hotbar[i];
+    const name = slotNames[i] || (stack && stack.id > 0 ? stateName(stack.id) : null);
     if (name) {
-      swatch.style.background = colorOfName(name);
+      drawSlotIcon(icon, name);
       count.textContent = stack && stack.count > 0 ? stack.count : '';
-    } else if (stack && stack.id > 0) {
-      swatch.style.background = '#556';
-      count.textContent = stack.count > 0 ? stack.count : '';
     } else {
-      swatch.style.background = 'rgba(255,255,255,.05)';
+      const ctx = icon.getContext('2d');
+      ctx.clearRect(0, 0, icon.width, icon.height);
       count.textContent = '';
     }
   }
@@ -1343,6 +1879,73 @@ function selectSlot(slot) {
   net.send({ t: 'slot', slot });
   updateHotbar();
 }
+
+// ----------------------------------------------------------------- stats UI
+const heartsEl = document.getElementById('hearts');
+const hungerEl = document.getElementById('hunger');
+const xpLevelEl = document.getElementById('xp-level');
+
+const HEART_SVG_BASE = `<svg viewBox="0 0 16 15" class="base" aria-hidden="true"><path d="M8 14C2.6 10.1 1.2 7 1.2 4C1.2 2 2.7 0.6 4.6 0.6 6.1 0.6 7.5 1.6 8 2.8 8.5 1.6 9.9 0.6 11.4 0.6 13.3 0.6 14.8 2 14.8 4 14.8 7 13.4 10.1 8 14Z"/></svg>`;
+const HEART_SVG_FILL = `<svg viewBox="0 0 16 15" class="fill" aria-hidden="true"><path d="M8 14C2.6 10.1 1.2 7 1.2 4C1.2 2 2.7 0.6 4.6 0.6 6.1 0.6 7.5 1.6 8 2.8 8.5 1.6 9.9 0.6 11.4 0.6 13.3 0.6 14.8 2 14.8 4 14.8 7 13.4 10.1 8 14Z"/></svg>`;
+const ICON_FOOD_BASE = `<svg viewBox="0 0 16 16" class="base" aria-hidden="true"><ellipse cx="6" cy="6.5" rx="5.5" ry="4.6"/><rect x="10" y="10" width="5.4" height="2.6" rx="1.3" transform="rotate(45 12.7 11.3)"/></svg>`;
+const ICON_FOOD_FILL = `<svg viewBox="0 0 16 16" class="fill" aria-hidden="true"><ellipse cx="6" cy="6.5" rx="5.5" ry="4.6"/><rect x="10" y="10" width="5.4" height="2.6" rx="1.3" transform="rotate(45 12.7 11.3)"/></svg>`;
+
+function heartHtml(level) {
+  const fill = level >= 2 ? 'full' : level === 1 ? 'half' : 'empty';
+  return `<span class="heart ${fill}">${HEART_SVG_BASE}${HEART_SVG_FILL}</span>`;
+}
+
+function hungerHtml(level) {
+  const fill = level >= 2 ? 'full' : level === 1 ? 'half' : 'empty';
+  return `<span class="food ${fill}">${ICON_FOOD_BASE}${ICON_FOOD_FILL}</span>`;
+}
+
+function updateStats() {
+  const health = clamp(player.health ?? 20, 0, 20);
+  const food = clamp(player.food ?? 20, 0, 20);
+  if (heartsEl) {
+    const hearts = [];
+    for (let i = 0; i < 10; i++) {
+      const level = health >= 2 * (i + 1) ? 2 : health >= 2 * i + 1 ? 1 : 0;
+      hearts.push(heartHtml(level));
+    }
+    heartsEl.innerHTML = hearts.join('');
+  }
+  if (hungerEl) {
+    const foods = [];
+    for (let i = 0; i < 10; i++) {
+      const level = food >= 2 * (i + 1) ? 2 : food >= 2 * i + 1 ? 1 : 0;
+      foods.push(hungerHtml(level));
+    }
+    hungerEl.innerHTML = foods.join('');
+  }
+  if (xpLevelEl) xpLevelEl.textContent = String(Math.floor(player.xpLevel ?? 0));
+}
+
+// ------------------------------------------------------------------ tab list
+const tablistRowsEl = document.getElementById('tablist-rows');
+const tablistHeadEl = document.getElementById('tablist-head');
+
+function updateTablist() {
+  if (!tablistRowsEl || !tablistHeadEl) return;
+  const players = player.players || [];
+  const online = players.length;
+  tablistHeadEl.textContent = online ? `Online · ${online}` : '';
+  const rows = players
+    .slice(0, 12)
+    .map((p) => {
+      const name = p.display || p.name || '?';
+      const pending = p.latency == null ? '' : `<span class="ping">${p.latency}ms</span>`;
+      return `<li><span class="name">${escapeHtml(name)}</span>${pending}</li>`;
+    })
+    .join('');
+  tablistRowsEl.innerHTML = rows;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
 
 // -------------------------------------------------------------------- overlays
 const overlay = document.getElementById('overlay');
@@ -1357,7 +1960,29 @@ function showOverlay() { overlay.classList.remove('hidden'); }
 
 // ------------------------------------------------------------------ debug text
 const debugEl = document.getElementById('debug');
+const hudEl = document.getElementById('hud');
 let frames = 0, fps = 0, lastFpsAt = performance.now();
+
+function toggleDebug() {
+  if (!debugEl) return;
+  debugEl.classList.toggle('hidden');
+}
+
+function toggleTablist() {
+  const el = document.getElementById('tablist');
+  if (!el) return;
+  el.hidden = !el.hidden;
+}
+
+function togglePalette() {
+  if (!paletteEl) return;
+  paletteEl.hidden = !paletteEl.hidden;
+}
+
+function toggleHud() {
+  if (!hudEl) return;
+  hudEl.classList.toggle('hidden');
+}
 
 function updateDebug() {
   const state = net.lastState;
@@ -1451,6 +2076,34 @@ function frame(now) {
 
 let lastInputAt = 0;
 
+// ------------------------------------------------------------- sky + world time
+// The world clock arrives via the server's UpdateTime; it maps to a
+// day/night factor and to the sun/moon directions used by the sky shader.
+function computeDayNight() {
+  const t = ((player.time || 0) % 24000 + 24000) % 24000;
+  const ang = ((t - 12000) / 24000) * Math.PI * 2;
+  const day = Math.max(0.10, 0.5 + 0.5 * Math.cos(ang));
+  const uSun = norm3([Math.sin(ang) * 0.55, Math.cos(ang) + 0.25, 0.45]);
+  const uMoon = norm3([-uSun[0], Math.max(0.25, -uSun[1]), -uSun[2]]);
+  const fog = [
+    0.05 + (0.62 - 0.05) * day,
+    0.06 + (0.75 - 0.06) * day,
+    0.12 + (0.92 - 0.12) * day,
+  ];
+  const light = [
+    0.38 + 0.62 * day,
+    0.39 + 0.59 * day,
+    0.55 + 0.42 * day,
+  ];
+  return { day, night: 1 - day, uSun, uMoon, fog, light };
+}
+
+function norm3(v) {
+  const len = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / len, v[1] / len, v[2] / len];
+}
+
+
 function draw() {
   const width = canvas.clientWidth, height = canvas.clientHeight;
   if (canvas.width !== width || canvas.height !== height) {
@@ -1458,6 +2111,10 @@ function draw() {
     canvas.height = height;
   }
   gl.viewport(0, 0, width, height);
+
+  // --- sky (drawn first, depth off)
+  const dn = computeDayNight();
+  view.fog = dn.fog;
   gl.clearColor(view.fog[0], view.fog[1], view.fog[2], 1);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   gl.enable(gl.DEPTH_TEST);
@@ -1479,7 +2136,6 @@ function draw() {
   const fogFar = view.renderDistance * 16;
   const planes = frustumPlanes(viewProj);
 
-  // --- sky gradient (drawn first, depth writes off)
   if (skyProgram) {
     const f = forwardVector(view.yaw, view.pitch);
     const right = [Math.cos((view.yaw * Math.PI) / 180), 0, -Math.sin((view.yaw * Math.PI) / 180)];
@@ -1494,10 +2150,12 @@ function draw() {
     gl.uniform3f(skyProgram.uRight, right[0], right[1], right[2]);
     gl.uniform3f(skyProgram.uUp, up[0], up[1], up[2]);
     gl.uniform3f(skyProgram.uForward, f[0], f[1], f[2]);
+    gl.uniform3f(skyProgram.uSun, dn.uSun[0], dn.uSun[1], dn.uSun[2]);
+    gl.uniform3f(skyProgram.uMoon, dn.uMoon[0], dn.uMoon[1], dn.uMoon[2]);
     gl.uniform1f(skyProgram.uTanHalfFov, Math.tan((view.fov * Math.PI) / 360));
     gl.uniform1f(skyProgram.uAspect, width / height);
-    gl.uniform3f(skyProgram.uHorizon, 0.74, 0.85, 0.97);
-    gl.uniform3f(skyProgram.uZenith, 0.36, 0.58, 0.92);
+    gl.uniform1f(skyProgram.uNight, dn.night);
+    gl.uniform1f(skyProgram.uTime, performance.now() / 1000);
     gl.depthMask(false);
     gl.disable(gl.DEPTH_TEST);
     gl.bindVertexArray(skyProgram.vao);
@@ -1507,39 +2165,47 @@ function draw() {
     gl.depthMask(true);
   }
 
-  const drawChunks = (program, transparent) => {
+  if (atlasDirty) { buildAtlasGL(); atlasDirty = false; }
+
+  const drawChunks = (program, part) => {
     gl.useProgram(program.program);
     gl.uniformMatrix4fv(program.uViewProj, false, viewProj);
     gl.uniform3f(program.uEye, eye[0], eye[1], eye[2]);
     gl.uniform3f(program.uFog, view.fog[0], view.fog[1], view.fog[2]);
     gl.uniform1f(program.uFogNear, fogFar * 0.45);
     gl.uniform1f(program.uFogFar, fogFar);
+    gl.uniform3f(program.uLight, dn.light[0], dn.light[1], dn.light[2]);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, atlasTexture);
+    gl.uniform1i(program.uAtlas, 0);
+    if (program.uTime) gl.uniform1f(program.uTime, performance.now() / 1000);
     for (const mesh of meshes.values()) {
-      const part = transparent ? mesh.trans : mesh.solid;
-      if (!part) continue;
+      const p = mesh[part];
+      if (!p) continue;
       const minX = mesh.cx * 16, minZ = mesh.cz * 16;
       const dx = minX + 8 - eye[0], dz = minZ + 8 - eye[2];
       if (dx * dx + dz * dz > (fogFar + 24) * (fogFar + 24)) continue;
       if (!boxVisible(planes, minX, world.minY, minZ, minX + 16, world.minY + world.height, minZ + 16)) continue;
-      gl.bindVertexArray(part.vao);
-      gl.drawArrays(gl.TRIANGLES, 0, part.count);
+      gl.bindVertexArray(p.vao);
+      gl.drawArrays(gl.TRIANGLES, 0, p.count);
     }
     gl.bindVertexArray(null);
   };
 
-  drawChunks(solidProgram, false);
+  drawChunks(solidProgram, 'solid');
+  if (cutoutProgram) drawChunks(cutoutProgram, 'cutout');
 
   if (alphaProgram) {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(false);
-    drawChunks(alphaProgram, true);
+    drawChunks(alphaProgram, 'trans');
     gl.depthMask(true);
     gl.disable(gl.BLEND);
   }
 
-  // --- entities as little boxes, drawn with the same solid program
-  drawEntities(solidProgram, viewProj, eye);
+  // --- entities: textured mobs and players, drawn with the solid program
+  drawEntities(solidProgram, viewProj, eye, dn);
 
   drawBlockOutline(viewProj);
 }
@@ -1549,7 +2215,7 @@ let targetBlock = null;
 
 function drawBlockOutline(viewProj) {
   if (!lineProgram || !targetBlock) return;
-  const grow = 0.003;
+  const grow = 0.012;
   gl.useProgram(lineProgram.program);
   gl.uniformMatrix4fv(lineProgram.uViewProj, false, viewProj);
   gl.uniform3f(
@@ -1559,21 +2225,158 @@ function drawBlockOutline(viewProj) {
     targetBlock.z - grow,
   );
   gl.uniform3f(lineProgram.uScale, 1 + grow * 2, 1 + grow * 2, 1 + grow * 2);
-  gl.uniform4f(lineProgram.uColor, 0.05, 0.05, 0.06, 0.85);
+  gl.uniform4f(lineProgram.uColor, 0.08, 0.08, 0.09, 0.95);
   gl.bindVertexArray(lineProgram.vao);
   gl.drawArrays(gl.LINES, 0, 24);
   gl.bindVertexArray(null);
 }
 
-function drawEntities(program, viewProj, eye) {
+// ----------------------------------------------------------------- entities
+// Entities arrive as (id, kind, pos, yaw, player).  We draw them as small
+// boxes with skin textures — players get a head + torso + two legs, mobs get
+// a slightly tapered body + head + legs.  Textured and shaded exactly like
+// blocks so they sit in the world.
+
+const entitySkinCache = new Map(); // "player:<id>" / "mob:<id>:<kind>" -> slots
+const entityPaletteCache = new Map();
+
+const PLAYER_TONES = [[240,192,160],[224,172,105],[198,134,66],[141,85,36],[92,58,30],[234,195,160]];
+const SHIRT_COLORS = [[217,62,62],[62,107,217],[62,177,79],[143,79,217],[224,139,62],[62,201,177],[217,201,62],[212,90,160]];
+const PANTS_COLORS = [[58,63,110],[81,68,46],[46,81,58],[58,58,66]];
+const MOB_SKINS = {
+  creeper: { body: [76,158,58], head: [60,130,48], legs: [60,124,48] },
+  pig: { body: [228,152,136], head: [222,138,124], legs: [210,126,114] },
+  cow: { body: [138,90,60], head: [126,76,52], legs: [88,54,36] },
+  sheep: { body: [232,232,230], head: [58,56,52], legs: [60,58,54] },
+  chicken: { body: [230,226,216], head: [240,216,96], legs: [232,190,52] },
+  zombie: { body: [92,140,58], head: [78,122,50], legs: [56,92,38] },
+  skeleton: { body: [222,212,196], head: [228,222,206], legs: [200,192,172] },
+  spider: { body: [52,48,44], head: [44,40,37], legs: [40,37,34] },
+  wolf: { body: [110,96,84], head: [96,84,72], legs: [76,66,56] },
+  turtle: { body: [104,138,64], head: [118,150,70], legs: [96,128,58] },
+  bee: { body: [228,208,54], head: [70,58,42], legs: [60,50,36] },
+  blaze: { body: [226,104,44], head: [190,72,32], legs: [120,52,26] },
+  default: { body: [150,152,158], head: [138,140,148], legs: [110,112,120] },
+};
+
+function mobSkinFor(kindName) {
+  const key = String(kindName || 'default').toLowerCase().replace(/[^a-z_]/g, '');
+  return MOB_SKINS[key] || MOB_SKINS['default'];
+}
+
+function entitySkinFor(entity) {
+  const key = (entity.player ? 'p' : 'm') + ':' + entity.id;
+  if (entitySkinCache.has(key)) return entitySkinCache.get(key);
+
+  const rng = mulberry32(hashString('entity' + entity.id + (entity.player ? ':p' : ':')));
+  let head, torso, legs, body;
+  if (entity.player) {
+    const skin = PLAYER_TONES[Math.floor(rng() * PLAYER_TONES.length)];
+    const shirt = SHIRT_COLORS[Math.floor(rng() * SHIRT_COLORS.length)];
+    const pants = PANTS_COLORS[Math.floor(rng() * PANTS_COLORS.length)];
+    head = skin; torso = shirt; legs = pants; body = skin;
+  } else {
+    const skin = mobSkinFor(entity.kind_name || entity.kind);
+    head = skin.head; torso = skin.body; legs = skin.legs; body = skin.body;
+  }
+
+  // head texture: base + two dark eyes
+  const headData = new Uint8ClampedArray(TEX_SIZE * TEX_SIZE * 4);
+  for (let y = 0; y < TEX_SIZE; y++) for (let x = 0; x < TEX_SIZE; x++) {
+    const o = (y * TEX_SIZE + x) * 4;
+    const k = 0.9 + rng() * 0.2;
+    headData[o] = head[0] * k; headData[o + 1] = head[1] * k; headData[o + 2] = head[2] * k; headData[o + 3] = 255;
+  }
+  for (const [ex, ey] of [[4, 6], [11, 6]]) {
+    for (let y = ey; y < ey + 2; y++) for (let x = ex; x < ex + 2; x++) {
+      const o = (y * TEX_SIZE + x) * 4;
+      headData[o] = 24; headData[o + 1] = 24; headData[o + 2] = 28; headData[o + 3] = 255;
+    }
+  }
+
+  // torso: base with a lighter collar row
+  const torsoData = new Uint8ClampedArray(TEX_SIZE * TEX_SIZE * 4);
+  for (let y = 0; y < TEX_SIZE; y++) for (let x = 0; x < TEX_SIZE; x++) {
+    const o = (y * TEX_SIZE + x) * 4;
+    const k = 0.88 + rng() * 0.24;
+    let c = torso;
+    if (y === 0) c = [torso[0] * 1.18, torso[1] * 1.18, torso[2] * 1.18];
+    torsoData[o] = c[0] * k; torsoData[o + 1] = c[1] * k; torsoData[o + 2] = c[2] * k; torsoData[o + 3] = 255;
+  }
+
+  // legs: flat pants
+  const legData = new Uint8ClampedArray(TEX_SIZE * TEX_SIZE * 4);
+  for (let y = 0; y < TEX_SIZE; y++) for (let x = 0; x < TEX_SIZE; x++) {
+    const o = (y * TEX_SIZE + x) * 4;
+    const k = 0.86 + rng() * 0.22;
+    legData[o] = legs[0] * k; legData[o + 1] = legs[1] * k; legData[o + 2] = legs[2] * k; legData[o + 3] = 255;
+  }
+
+  const headSlot = textureSlotFromImage('head' + key, headData);
+  const torsoSlot = textureSlotFromImage('torso' + key, torsoData);
+  const legSlot = textureSlotFromImage('leg' + key, legData);
+
+  const out = { head: headSlot, torso: torsoSlot, legs: legSlot };
+  entitySkinCache.set(key, out);
+  return out;
+}
+
+const PLAYER_BOXES = [
+  { x0: -0.27, y0: 0.58, z0: -0.13, x1: 0.27, y1: 1.28, z1: 0.13, tex: 'torso' },
+  { x0: -0.405, y0: 0.62, z0: -0.11, x1: -0.27, y1: 1.24, z1: 0.11, tex: 'torso' },
+  { x0: 0.27, y0: 0.62, z0: -0.11, x1: 0.405, y1: 1.24, z1: 0.11, tex: 'torso' },
+  { x0: -0.20, y0: 1.28, z0: -0.20, x1: 0.20, y1: 1.68, z1: 0.20, tex: 'head' },
+  { x0: -0.23, y0: 0.0,  z0: -0.11, x1: -0.03, y1: 0.58, z1: 0.11, tex: 'legs' },
+  { x0: 0.03,  y0: 0.0,  z0: -0.11, x1: 0.23,  y1: 0.58, z1: 0.11, tex: 'legs' },
+];
+const MOB_BOXES = [
+  { x0: -0.25, y0: 0.52, z0: -0.20, x1: 0.25, y1: 1.18, z1: 0.20, tex: 'torso' },
+  { x0: -0.38, y0: 0.58, z0: -0.17, x1: -0.25, y1: 1.12, z1: 0.17, tex: 'torso' },
+  { x0: 0.25, y0: 0.58, z0: -0.17, x1: 0.38, y1: 1.12, z1: 0.17, tex: 'torso' },
+  { x0: -0.19, y0: 1.18, z0: -0.19, x1: 0.19, y1: 1.54, z1: 0.19, tex: 'head' },
+  { x0: -0.20, y0: 0.0,  z0: -0.14, x1: -0.04, y1: 0.52, z1: 0.14, tex: 'legs' },
+  { x0: 0.04,  y0: 0.0,  z0: -0.14, x1: 0.20,  y1: 0.52, z1: 0.14, tex: 'legs' },
+];
+
+function drawEntities(program, viewProj, eye, dn) {
   if (!player.entities.length) return;
   const verts = [];
   for (const entity of player.entities) {
+    if (player.entityId != null && entity.id === player.entityId) continue;
     const [ex, ey, ez] = entity.pos;
-    const w = 0.35, h = entity.player ? 1.8 : 0.9;
-    const rgb = entity.player ? [0.95, 0.55, 0.2] : [0.6, 0.9, 0.4];
-    pushBox(verts, ex - w, ey, ez - w, ex + w, ey + h, ez + w, rgb);
+    const dx = ex - eye[0], dz = ez - eye[2], dy = ey + 1 - eye[1];
+    if (dx * dx + dz * dz > 1600) continue;
+
+    const skin = entitySkinFor(entity);
+    const isPlayer = entity.player;
+    const boxes = isPlayer ? PLAYER_BOXES : MOB_BOXES;
+    const yaw = ((entity.yaw || 0) * Math.PI) / 180;
+    const sy = Math.sin(yaw), cy = Math.cos(yaw);
+
+    for (const box of boxes) {
+      const slot = skin[isPlayer ? box.tex : box.tex];
+      const slotFor = skin[box.tex];
+      for (let fi = 0; fi < 6; fi++) {
+        const f = FACES[fi];
+        const nx = f.n[0] * cy - f.n[2] * sy;
+        const nz = f.n[0] * sy + f.n[2] * cy;
+        const ny = f.n[1];
+        const shade = f.shade;
+        for (let k = 0; k < 6; k++) {
+          const c = f.v[QUAD_ORDER[k]];
+          const lx = c[0] ? box.x1 : box.x0;
+          const ly = c[1] ? box.y1 : box.y0;
+          const lz = c[2] ? box.z1 : box.z0;
+          const wx = ex + lx * cy - lz * sy;
+          const wz = ez + lx * sy + lz * cy;
+          const uv = faceUv(f.axis, c);
+          verts.push(wx, ey + ly, wz, uv[0], uv[1], slotFor, nx, ny, nz, shade);
+        }
+      }
+    }
   }
+
+  if (!verts.length) return;
   const data = new Float32Array(verts);
   const part = upload(data);
   if (!part) return;
@@ -1583,28 +2386,15 @@ function drawEntities(program, viewProj, eye) {
   gl.uniform3f(program.uFog, view.fog[0], view.fog[1], view.fog[2]);
   gl.uniform1f(program.uFogNear, 1e9);
   gl.uniform1f(program.uFogFar, 1e9 + 1);
+  gl.uniform3f(program.uLight, dn ? dn.light[0] : 1, dn ? dn.light[1] : 1, dn ? dn.light[2] : 1);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, atlasTexture);
+  gl.uniform1i(program.uAtlas, 0);
   gl.bindVertexArray(part.vao);
   gl.drawArrays(gl.TRIANGLES, 0, part.count);
   gl.bindVertexArray(null);
   gl.deleteBuffer(part.vbo);
   gl.deleteVertexArray(part.vao);
-}
-
-function pushBox(out, x0, y0, z0, x1, y1, z1, rgb) {
-  const corners = [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1],
-                   [x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]];
-  const faces = [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]];
-  const normals = [[0, -1, 0], [0, 1, 0], [0, 0, 1], [0, 0, -1], [1, 0, 0], [-1, 0, 0]];
-  const shades = [0.5, 1.0, 0.8, 0.8, 0.7, 0.7];
-  faces.forEach((face, index) => {
-    const n = normals[index];
-    for (const i of [0, 1, 2, 0, 2, 3]) {
-      const c = corners[face[i]];
-      out.push(c[0], c[1], c[2],
-        rgb[0] * shades[index], rgb[1] * shades[index], rgb[2] * shades[index],
-        n[0], n[1], n[2]);
-    }
-  });
 }
 
 // ------------------------------------------------------------------- start-up

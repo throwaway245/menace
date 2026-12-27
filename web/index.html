@@ -12,9 +12,14 @@
 <div id="hud">
   <div id="crosshair"></div>
 
+  <div id="tablist" hidden>
+    <div id="tablist-head"></div>
+    <ul id="tablist-rows"></ul>
+  </div>
+
   <div id="topright">
     <div id="serverinfo">connecting…</div>
-    <div id="debug"></div>
+    <pre id="debug" class="hidden"></pre>
   </div>
 
   <div id="chatlog"></div>
@@ -23,8 +28,13 @@
          placeholder="say something, or /command" hidden>
 
   <div id="bottom">
-    <div id="palette"></div>
+    <div id="stats">
+      <div id="hearts" title="health"></div>
+      <div id="hunger" title="hunger"></div>
+    </div>
+    <div id="palette" hidden></div>
     <div id="hotbar"></div>
+    <div id="xp-level" title="experience level">0</div>
   </div>
 </div>
 
@@ -38,7 +48,7 @@
       <li><b>W A S D</b> move</li>
       <li><b>Space</b> jump &middot; <b>Shift</b> sneak &middot; <b>Ctrl</b> sprint</li>
       <li><b>Mouse</b> look &middot; <b>Left click</b> dig &middot; <b>Right click</b> place</li>
-      <li><b>1–9</b> hotbar &middot; <b>T</b> chat &middot; <b>F</b> fly &middot; <b>Esc</b> release mouse</li>
+      <li><b>1–9</b> hotbar &middot; <b>T</b> chat &middot; <b>Tab</b> tab list &middot; <b>F3</b> debug &middot; <b>F1</b> HUD &middot; <b>F</b> fly &middot; <b>Esc</b> release mouse</li>
     </ul>
     <button id="play">Click to play</button>
   </div>

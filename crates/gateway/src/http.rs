@@ -73,15 +73,26 @@ impl Response {
     }
 }
 
+/// Limits that keep a hostile or buggy client from exhausting gateway memory
+/// by flooding header lines or a huge request line.
+const MAX_REQUEST_LINE: usize = 8 * 1024;
+const MAX_HEADERS: usize = 128;
+const MAX_HEADER_LINE: usize = 4 * 1024;
+const MAX_HEADERS_TOTAL: usize = 32 * 1024;
+
+fn status_error(kind: std::io::ErrorKind, message: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(kind, message.into())
+}
+
 pub fn read_request(stream: &mut TcpStream) -> std::io::Result<Request> {
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     if reader.read_line(&mut line)? == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "empty request",
-        ));
+        return Err(status_error(std::io::ErrorKind::UnexpectedEof, "empty request"));
+    }
+    if line.len() > MAX_REQUEST_LINE {
+        return Err(status_error(std::io::ErrorKind::InvalidData, "request line too long"));
     }
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
@@ -92,10 +103,18 @@ pub fn read_request(stream: &mut TcpStream) -> std::io::Result<Request> {
     };
 
     let mut headers = Vec::new();
+    let mut total = 0usize;
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 {
             break;
+        }
+        total += header.len();
+        if header.len() > MAX_HEADER_LINE || total > MAX_HEADERS_TOTAL {
+            return Err(status_error(std::io::ErrorKind::InvalidData, "headers too large"));
+        }
+        if headers.len() >= MAX_HEADERS {
+            return Err(status_error(std::io::ErrorKind::InvalidData, "too many headers"));
         }
         let trimmed = header.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {

@@ -43,9 +43,11 @@ const READ_SLICE: Duration = Duration::from_millis(10);
 pub enum Auth {
     /// No session server check (offline-mode / LAN servers).
     Offline,
-    /// Reserved for Microsoft accounts: stored so the CLI can report clearly
-    /// what is missing instead of failing with a cryptic kick.
-    Microsoft { access_token: String },
+    /// Microsoft account: the access token from
+    /// `menace_auth::authenticate` plus the profile UUID. The bot posts the
+    /// session join inside the Encryption Response handling (see
+    /// `docs/protocol.md` — online mode).
+    Microsoft { access_token: String, uuid: u128 },
 }
 
 #[derive(Clone, Debug)]
@@ -174,11 +176,12 @@ impl BotShared {
         let player = self.state.read().unwrap().clone();
         let entities = self.entities.read().unwrap().clone();
         let players = self.players.read().unwrap().clone();
+        let world_time = player.world_time;
         Snapshot {
             player,
             entities,
             players,
-            world_time: 0,
+            world_time,
         }
     }
 
@@ -214,14 +217,18 @@ impl Bot {
     /// Connect, log in, wait for `Join Game`, then start the tick thread.
     pub fn connect(config: BotConfig) -> Result<Bot, BotError> {
         let shared = BotShared::new(config.protocol);
-        // measure the round trip up front: the play state has no ping packet we
-        // may initiate, so this is the honest number we can report
-        if let Ok(info_ping) = menace_protocol::status::ping_with_timeout(
+        // Measure the server-list round trip up front.  The play state has no
+        // ping the client may initiate, so this is the honest latency number we
+        // can report until the first KeepAlive/pong.
+        let measured_latency = menace_protocol::status::ping_with_timeout(
             &config.address,
             config.protocol,
             Duration::from_secs(5),
-        ) {
-            let _ = info_ping;
+        )
+        .ok()
+        .and_then(|ping| ping.latency_ms);
+        if let Some(ms) = measured_latency {
+            shared.latency.store(ms as i32, Ordering::SeqCst);
         }
         let mut conn = Connection::connect(
             ResolvedAddr(&config.address),
@@ -233,7 +240,10 @@ impl Bot {
         let (host, port) = split_addr(&config.address);
         let (id, payload) = sb::handshake(config.protocol.number(), &host, port, 2);
         conn.write_packet(id, &payload)?;
-        let (id, payload) = sb::login_start(&config.username, None);
+        let (id, payload) = match &config.auth {
+            Auth::Offline => sb::login_start(&config.username, None),
+            Auth::Microsoft { uuid, .. } => sb::login_start(&config.username, Some(*uuid)),
+        };
         conn.write_packet(id, &payload)?;
 
         // ---- login-state loop
@@ -256,21 +266,26 @@ impl Bot {
                     public_key,
                     verify_token,
                 } => {
-                    // Respond regardless: offline-mode servers may still ask for
-                    // encryption, and an online-mode server will tell us off
-                    // afterwards with a readable reason.
                     let secret = menace_protocol::crypt::random_secret()?;
+                    // Online mode: the client posts the session join before
+                    // encryption starts. Offline mode does not post anything —
+                    // there is no session server to prove ownership to.
+                    if let Auth::Microsoft {
+                        access_token,
+                        uuid,
+                    } = &config.auth
+                    {
+                        let server_hash =
+                            menace_protocol::crypt::server_hash(&server_id, &secret, &public_key);
+                        menace_auth::session_join(access_token, &format!("{uuid:032x}"), &server_hash)
+                            .map_err(|e| BotError::Auth(e.to_string()))?;
+                    }
                     let enc_secret = menace_protocol::crypt::rsa_encrypt(&public_key, &secret)?;
                     let enc_token =
                         menace_protocol::crypt::rsa_encrypt(&public_key, &verify_token)?;
                     let (id, payload) = sb::encryption_response(&enc_secret, &enc_token);
                     conn.write_packet(id, &payload)?;
                     conn.enable_encryption(&secret);
-                    // The session server "join" call needs HTTPS; see README.
-                    let _ = menace_protocol::crypt::server_hash(&server_id, &secret, &public_key);
-                    if let Auth::Microsoft { .. } = config.auth {
-                        // (roadmap) session join over TLS
-                    }
                 }
                 Packet::LoginPluginRequest { message_id, .. } => {
                     let (id, payload) = sb::login_plugin_response(message_id, None);
@@ -310,27 +325,12 @@ impl Bot {
             let packet = play_packet(packet_id, data, 24)?;
             match packet {
                 Packet::JoinGame(game) => {
-                    let dimension = game.dimension();
-                    {
-                        let mut world = shared.world.write().unwrap();
-                        world.min_y = dimension.min_y;
-                        world.height = dimension.height;
-                        world.name = game.dimension_name.clone();
-                        world.clear();
-                    }
-                    {
-                        let mut st = shared.state.write().unwrap();
-                        st.entity_id = game.entity_id;
-                        st.gamemode = game.gamemode;
-                        st.dimension = game.dimension_name.clone();
-                        st.dimension_type = game.dimension_type.clone();
-                        st.view_distance = game.view_distance;
-                        st.flying = false;
-                        st.connected = true;
-                    }
-                    shared.connected.store(true, Ordering::SeqCst);
-                    // Stash the dimension for the loop thread via the world.
+                    // Single code path: handle_packet does all the
+                    // world/state bookkeeping (including a world.clear()).
                     handle_packet(&shared, Packet::JoinGame(game), &mut conn, &ev_tx)?;
+                    let mut st = shared.state.write().unwrap();
+                    st.connected = true;
+                    shared.connected.store(true, Ordering::SeqCst);
                     break;
                 }
                 Packet::Disconnect { reason } => {
@@ -1018,12 +1018,10 @@ fn handle_packet(
         }
         Packet::UnloadChunk { x, z } => {
             shared.world.write().unwrap().unload_chunk(x, z);
+            // No block change: the chunk-unload binary message already removes
+            // every block the browser knows about, so an extra edit would only
+            // fabricate a phantom change at (x << 4, 0, z << 4).
             shared.mark_chunk_dirty(x, z);
-            shared
-                .block_changes
-                .lock()
-                .unwrap()
-                .push(BlockChange { x: x << 4, y: i32::MIN, z: z << 4, state: 0 });
             let _ = ev_tx.send(Event::ChunkUnloaded { x, z });
         }
         Packet::BlockUpdate { x, y, z, state } => {
@@ -1300,10 +1298,15 @@ fn handle_packet(
         Packet::FeatureFlags(flags) => {
             *shared.feature_flags.write().unwrap() = flags;
         }
+        Packet::Ping(id) => {
+            // The server pings us to measure the round trip; echo it back
+            // the way vanilla does, otherwise it kicks the client as unresponsive.
+            let (pid, payload) = sb::pong(id);
+            let _ = conn.write_packet(pid, &payload);
+        }
         Packet::PluginMessage { .. }
         | Packet::BundleDelimiter
         | Packet::Acknowledgement(_)
-        | Packet::Ping(_)
         | Packet::ServerData { .. }
         | Packet::OpenScreen { .. }
         | Packet::CloseContainer(_)

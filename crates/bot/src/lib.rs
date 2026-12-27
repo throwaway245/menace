@@ -23,6 +23,8 @@
 //!
 //! The same object drives the browser client: the gateway reads
 //! [`Bot::shared`] for world/player state and pushes [`Command`]s back.
+#![forbid(unsafe_code)]
+
 
 pub mod bot;
 pub mod events;

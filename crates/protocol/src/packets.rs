@@ -844,6 +844,9 @@ pub struct StatusResponse {
     pub description: String,
     pub favicon: Option<String>,
     pub raw: String,
+    /// Round-trip time of the status ping, in milliseconds.  Set by the pinger;
+    /// `None` for responses constructed without a live round trip.
+    pub latency_ms: Option<u64>,
 }
 
 impl StatusResponse {
@@ -867,6 +870,7 @@ impl StatusResponse {
                 .unwrap_or_default(),
             favicon: v.path("favicon").and_then(|x| x.as_str()).map(|s| s.to_string()),
             raw: json.to_string(),
+            latency_ms: None,
         })
     }
 }

@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  test:
+    name: build and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+      - name: Build
+        run: cargo build --workspace --locked
+      - name: Test (offline; no Minecraft server needed)
+        run: cargo test --workspace --locked
+      - name: Unsafe code is forbidden
+        run: |
+          if grep -rInE "unsafe[[:space:]]*(fn|impl|trait|struct|enum|union|block|\{)" --include="*.rs" crates | grep -v target; then
+            echo "unsafe code found (crate is supposed to be forbid(unsafe_code))" >&2
+            exit 1
+          fi
+
+  package:
+    name: release build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - name: Build the release binary
+        run: cargo build --release --locked
+      - name: "Smoke: --version and --help"
+        run: |
+          ./target/release/menace --version
+          ./target/release/menace --help

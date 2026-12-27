@@ -16,6 +16,8 @@
 //! println!("play at {}", gateway.url());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+#![forbid(unsafe_code)]
+
 
 pub mod http;
 pub mod proto;
@@ -39,15 +41,17 @@ const STYLE_CSS: &str = include_str!("../../../web/style.css");
 
 /// Web assets live in `web/` at the repo root.  Release builds embed them (the
 /// binary is then self-contained); debug builds prefer the files on disk so the
-/// browser client can be edited without recompiling the gateway.
-fn asset(name: &str, embedded: &'static str) -> &'static str {
+/// browser client can be edited without recompiling the gateway.  Loading is
+/// not cached: an edited file must show up on the next page refresh, which is
+/// the whole point of the debug path.
+fn asset(name: &str, embedded: &'static str) -> String {
     if cfg!(debug_assertions) {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/");
         if let Ok(text) = std::fs::read_to_string(format!("{path}{name}")) {
-            return Box::leak(text.into_boxed_str());
+            return text;
         }
     }
-    embedded
+    embedded.to_string()
 }
 
 /// How often the gateway pushes world deltas / state to browsers.
