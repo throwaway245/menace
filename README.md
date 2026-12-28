@@ -65,6 +65,31 @@ java -jar server.jar --nogui          # in one terminal
 cargo run -p menace -- --server 127.0.0.1:25565 --username Menace
 ```
 
+### Lightweight Paper test server
+
+For local testing and automated runs, `tools/minimal-server/` can set up and
+launch a minimal **Paper 1.20.1** server automatically (flat world,
+`online-mode=false`, op'd `Menace`, no structures, and gamerules that disable
+mob/patrol/trader/insomnia spawning, freeze time at noon, stop weather, and
+turn off drops):
+
+```bash
+# 1. prepare the server directory (flat world, offline mode, minimal settings)
+tools/minimal-server/setup.sh /tmp/mcserver /path/to/paper-1.20.1-196.jar
+
+# 2. start it (reads console commands from /tmp/mcserver/cmd.txt)
+tools/minimal-server/run.sh /tmp/mcserver
+
+# 3. once it prints "Done", apply the lightweight gamerules
+cat tools/minimal-server/gamerules.txt >> /tmp/mcserver/cmd.txt
+
+# 4. connect Menace
+cargo run -p menace -- --server 127.0.0.1:25565 --username Menace
+```
+
+See [`docs/minimal-server.md`](docs/minimal-server.md) for details on the
+settings and gamerules.
+
 ### Microsoft online mode
 
 With no `--client-id`, `--online` fails with clear registration instructions. To use a
@@ -205,10 +230,10 @@ snapshot. It is written to be safe to re-run against the same world.
 
 ![the browser client](docs/screenshot.png)
 
-*The WebGL2 client on a vanilla 1.20.1 world: terrain, trees, water and sky, with
-the HUD, hotbar and creative block strip. Captured through software GL
-(`swiftshader`) on a 2-core box, which is why the frame counter reads 17; the
-same scene is limited by the renderer, not the network or the mesher.*
+*The WebGL2 client on a vanilla 1.20.1 world: grass, water pool, oak planks,
+glass, cobblestone, door, drifting clouds, starry sky, and the HUD (hearts,
+hunger, hotbar, crosshair). Captured through headless Chromium with SwiftShader
+WebGL2.*
 
 ![the block under the crosshair, outlined](docs/outline.png)
 

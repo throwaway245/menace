@@ -108,6 +108,8 @@ pub struct PlayerState {
     pub sneaking: bool,
     pub hotbar: [ItemStack; 9],
     pub view_distance: i32,
+    /// Last `Set Default Spawn Position`, if the server sent one.
+    pub spawn: Option<Vec3>,
     pub connected: bool,
     /// true once the server has told us where we are
     pub has_position: bool,
@@ -150,6 +152,7 @@ impl Default for PlayerState {
             sneaking: false,
             hotbar: [ItemStack::default(); 9],
             view_distance: 8,
+            spawn: None,
             connected: false,
             has_position: false,
             tick: 0,
@@ -232,6 +235,9 @@ pub struct ChatEntry {
     pub plain: String,
     pub raw_json: String,
     pub sender: Option<Uuid>,
+    /// The sender's tab-list name, resolved from `sender` when possible.  This
+    /// is what the browser shows; `sender` alone is just a uuid.
+    pub sender_name: Option<String>,
     pub overlay: bool,
 }
 
