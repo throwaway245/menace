@@ -474,6 +474,21 @@ fn handle_client_message(bot: &Arc<Bot>, text: &str) {
                 bot.attack(id as i32);
             }
         }
+        "use_entity" => {
+            if let Some(id) = int("id") {
+                let hand = if int("hand").unwrap_or(0) == 1 {
+                    menace_bot::Hand::Off
+                } else {
+                    menace_bot::Hand::Main
+                };
+                bot.use_entity(id as i32, hand);
+            }
+        }
+        "view_distance" => {
+            if let Some(d) = int("distance") {
+                bot.set_view_distance(d.clamp(2, 32) as i8);
+            }
+        }
         "goto" => {
             if let (Some(x), Some(z)) = (num("x"), num("z")) {
                 bot.goto(x, z);
@@ -519,7 +534,8 @@ fn handle_client_message(bot: &Arc<Bot>, text: &str) {
         "give" => {
             let item = json.get("item").and_then(|v| v.as_str()).unwrap_or("stone");
             let slot = int("slot").unwrap_or(0) as i8;
-            bot.creative_slot(slot, item, 64);
+            let count = int("count").unwrap_or(64).clamp(1, 64) as i8;
+            bot.creative_slot(slot, item, count);
         }
         "respawn" => bot.respawn(),
         "fly" => {
@@ -535,9 +551,14 @@ fn handle_client_message(bot: &Arc<Bot>, text: &str) {
         }
         "disconnect" => bot.disconnect(),
         "goto_spawn" => {
+            let (x, z) = bot
+                .state()
+                .spawn
+                .map(|p| (p.x, p.z))
+                .unwrap_or((0.0, 0.0));
             bot.send(Command::Goto {
-                x: 0.0,
-                z: 0.0,
+                x,
+                z,
                 tolerance: 1.0,
             });
         }
@@ -661,6 +682,7 @@ fn pump_loop(bot: Arc<Bot>, clients: Arc<Mutex<Vec<Client>>>, shutdown: Arc<Atom
                     entry.seq,
                     &entry.plain,
                     &entry.raw_json,
+                    entry.sender_name.as_deref(),
                     entry.overlay,
                 )));
             }

@@ -257,7 +257,9 @@ pub fn swing_arm(hand: i32) -> Built {
     finish(w, serverbound::play::SWING_ARM)
 }
 
-pub fn interact(entity_id: i32, kind: i32, target: Option<(f32, f32, f32)>) -> Built {
+/// `Interact`: kind 0 = interact (right-click), 1 = attack, 2 = interact at
+/// a position.  `hand` is 0 for the main hand and 1 for the off hand.
+pub fn interact(entity_id: i32, kind: i32, target: Option<(f32, f32, f32)>, hand: i32) -> Built {
     let mut w = Writer::new();
     w.varint(entity_id).varint(kind);
     if kind == 2 {
@@ -265,7 +267,7 @@ pub fn interact(entity_id: i32, kind: i32, target: Option<(f32, f32, f32)>) -> B
         w.f32(t.0).f32(t.1).f32(t.2);
     }
     if kind == 0 || kind == 2 {
-        w.varint(0); // main hand
+        w.varint(hand);
     }
     // every variant ends with the "sneaking" flag (1.16+); the server reads
     // past the end of the packet without it, which disconnects the client

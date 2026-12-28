@@ -1005,10 +1005,15 @@ in vec3 vWorld;
 out vec4 outColor;
 void main() {
   float slot = floor(vTex);
-  vec2 uv = (vec2(slot - floor(slot / 32.0) * 32.0, floor(slot / 32.0)) * 16.0 + vec2(vUv.x * 15.0 + 0.5, (1.0 - vUv.y) * 15.0 + 0.5)) / 512.0;
+  vec2 tile = vec2(slot - floor(slot / 32.0) * 32.0, floor(slot / 32.0)) * 16.0;
+  vec2 uv = (tile + vec2(vUv.x * 15.0 + 0.5, (1.0 - vUv.y) * 15.0 + 0.5)) / 512.0;
   vec4 tex = texture(uAtlas, uv);
+  // Subtle vanilla directional face shading on top of baked AO (vShade).
+  float dirLight = vNormal.y > 0.5 ? 1.0 : (vNormal.y < -0.5 ? 0.58 : (abs(vNormal.z) > 0.5 ? 0.84 : 0.72));
   float fog = clamp((vDist - uFogNear) / (uFogFar - uFogNear), 0.0, 1.0);
-  vec3 base = tex.rgb * vShade * uLight;
+  vec3 base = tex.rgb * (vShade * mix(0.92, 1.04, dirLight)) * uLight;
+  // Subtle sky-blue tint in cool shadows on upward/horizontal faces.
+  base += vec3(0.015, 0.028, 0.05) * max(vNormal.y, 0.0) * (1.0 - vShade * 0.5);
   outColor = vec4(mix(base, uFog, fog * fog), 1.0);
 }`;
 
@@ -1028,11 +1033,13 @@ in vec3 vWorld;
 out vec4 outColor;
 void main() {
   float slot = floor(vTex);
-  vec2 uv = (vec2(slot - floor(slot / 32.0) * 32.0, floor(slot / 32.0)) * 16.0 + vec2(vUv.x * 15.0 + 0.5, (1.0 - vUv.y) * 15.0 + 0.5)) / 512.0;
+  vec2 tile = vec2(slot - floor(slot / 32.0) * 32.0, floor(slot / 32.0)) * 16.0;
+  vec2 uv = (tile + vec2(vUv.x * 15.0 + 0.5, (1.0 - vUv.y) * 15.0 + 0.5)) / 512.0;
   vec4 tex = texture(uAtlas, uv);
   if (tex.a < 0.5) discard;
+  float dirLight = vNormal.y > 0.5 ? 1.0 : (vNormal.y < -0.5 ? 0.65 : (abs(vNormal.z) > 0.5 ? 0.88 : 0.78));
   float fog = clamp((vDist - uFogNear) / (uFogFar - uFogNear), 0.0, 1.0);
-  vec3 base = tex.rgb * vShade * uLight;
+  vec3 base = tex.rgb * (vShade * mix(0.92, 1.04, dirLight)) * uLight;
   outColor = vec4(mix(base, uFog, fog * fog), 1.0);
 }`;
 
@@ -1043,6 +1050,7 @@ uniform vec3 uFog;
 uniform float uFogNear;
 uniform float uFogFar;
 uniform vec3 uLight;
+uniform vec3 uEye;
 uniform float uTime;
 in vec3 vNormal;
 in float vDist;
@@ -1052,16 +1060,20 @@ in float vShade;
 in vec3 vWorld;
 out vec4 outColor;
 void main() {
-  // water/lava shimmer: a gentle UV drift, nothing that will ever look like
-  // bobbing
+  // Sample strictly inside the 16x16 atlas tile (1-texel inset) so water never
+  // bleeds into neighboring block textures; animate with a gentle shimmer.
   float slot = floor(vTex);
-  vec2 uv = (vec2(slot - floor(slot / 32.0) * 32.0, floor(slot / 32.0)) * 16.0 + vec2(vUv.x * 15.0 + 0.5, (1.0 - vUv.y) * 15.0 + 0.5)) / 512.0;
-  uv.x += sin(uTime * 1.4 + vWorld.x * 2.1 + vWorld.z * 1.7) * 0.012;
-  uv.y += cos(uTime * 1.1 + vWorld.x * 1.3 - vWorld.z * 1.9) * 0.012;
+  vec2 tile = vec2(slot - floor(slot / 32.0) * 32.0, floor(slot / 32.0)) * 16.0;
+  vec2 anim = fract(vec2(vUv.x, 1.0 - vUv.y + uTime * 0.03));
+  vec2 uv = (tile + anim * 13.0 + 1.5) / 512.0;
   vec4 tex = texture(uAtlas, uv);
+  vec3 viewDir = normalize(uEye - vWorld);
+  float fresnel = pow(1.0 - max(dot(normalize(vNormal), viewDir), 0.0), 3.0);
   float fog = clamp((vDist - uFogNear) / (uFogFar - uFogNear), 0.0, 1.0);
   vec3 base = tex.rgb * vShade * uLight;
-  outColor = vec4(mix(base, uFog, fog * fog), tex.a * 0.92);
+  // Soft sky reflection sheen at grazing angles on water surfaces.
+  base = mix(base, uFog * 1.06, fresnel * 0.28);
+  outColor = vec4(mix(base, uFog, fog * fog), clamp(tex.a * 0.78 + fresnel * 0.14, 0.0, 0.92));
 }`;
 
 function compile(type, source) {
@@ -1130,42 +1142,99 @@ uniform float uNight;
 uniform float uTime;
 out vec4 outColor;
 
+float hash2(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
 float hash3(vec3 p) {
   p = fract(p * vec3(0.1031, 0.1134, 0.0378));
   p += dot(p, p.yzx + 33.33);
   return fract((p.x + p.y) * p.z);
 }
 
+float valueNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = hash2(i);
+  float b = hash2(i + vec2(1.0, 0.0));
+  float c = hash2(i + vec2(0.0, 1.0));
+  float d = hash2(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// Compute a square-projected coordinate for the vanilla blocky sun/moon.
+float squareDisc(vec3 dir, vec3 center, float halfSize) {
+  float d = dot(dir, center);
+  if (d <= 0.0) return 0.0;
+  vec3 upRef = abs(center.y) > 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+  vec3 t = normalize(cross(upRef, center));
+  vec3 b = cross(center, t);
+  vec3 proj = dir / d - center;
+  float u = abs(dot(proj, t));
+  float v = abs(dot(proj, b));
+  float m = max(u, v);
+  return 1.0 - smoothstep(halfSize * 0.94, halfSize * 1.02, m);
+}
+
 void main() {
   vec3 dir = normalize(uForward + uRight * (vNdc.x * uAspect * uTanHalfFov) + uUp * (vNdc.y * uTanHalfFov));
-  float t = clamp(dir.y * 1.7 + 0.12, 0.0, 1.0);
-  vec3 horizon = mix(vec3(0.07, 0.09, 0.17), vec3(0.60, 0.74, 0.90), 1.0 - uNight);
-  vec3 zenith  = mix(vec3(0.01, 0.02, 0.07), vec3(0.21, 0.43, 0.85), 1.0 - uNight);
+  float day = 1.0 - uNight;
+
+  // Classic Minecraft sky gradient: bright #c0d8ff horizon to #78a7ff zenith.
+  float t = clamp(pow(max(dir.y, 0.0), 0.55), 0.0, 1.0);
+  vec3 dayHorizon = vec3(0.753, 0.847, 1.0);
+  vec3 dayZenith  = vec3(0.471, 0.655, 1.0);
+  vec3 nightHorizon = vec3(0.03, 0.04, 0.09);
+  vec3 nightZenith  = vec3(0.005, 0.008, 0.025);
+  vec3 horizon = mix(nightHorizon, dayHorizon, day);
+  vec3 zenith  = mix(nightZenith, dayZenith, day);
   vec3 base = mix(horizon, zenith, t);
 
-  // sun: a small hard disc plus a warm glow that follows it down at dusk
-  float sunD = max(dot(dir, uSun), 0.0);
-  base += vec3(1.0, 0.82, 0.45) * smoothstep(0.9985, 0.9997, sunD) * (1.0 - uNight) * 1.3;
-  base += vec3(1.0, 0.75, 0.40) * pow(sunD, 8.0) * (1.0 - uNight) * 0.32;
+  // Subtle warm sunrise/sunset glow band near the horizon when the sun is low.
+  float sunElev = abs(uSun.y);
+  float twilight = (1.0 - smoothstep(0.0, 0.35, sunElev)) * clamp(1.0 - abs(dir.y) * 2.5, 0.0, 1.0);
+  float sunSide = max(dot(normalize(vec3(dir.x, 0.0, dir.z)), normalize(vec3(uSun.x, 0.0, uSun.z))), 0.0);
+  base = mix(base, vec3(0.95, 0.45, 0.22), twilight * pow(sunSide, 2.0) * 0.65);
 
-  // moon at night: crisp disc + soft blue halo
-  float moonD = max(dot(dir, uMoon), 0.0);
-  base += vec3(0.92, 0.95, 1.0) * smoothstep(0.9985, 0.9993, moonD) * uNight * 1.2;
-  base += vec3(0.55, 0.68, 0.92) * pow(moonD, 42.0) * uNight * 0.28;
+  // Vanilla square sun & subtle warm halo.
+  float sunBox = squareDisc(dir, uSun, 0.085);
+  float sunGlow = pow(max(dot(dir, uSun), 0.0), 12.0) * day * 0.22;
+  base += vec3(1.0, 0.88, 0.55) * sunGlow;
+  base = mix(base, vec3(1.0, 0.98, 0.82), sunBox * day);
 
-  // stars: 3D-grid hash, only in the upper half of the sky
-  if (uNight > 0.05 && dir.y > -0.02) {
+  // Vanilla square moon & soft blue glow.
+  float moonBox = squareDisc(dir, uMoon, 0.068);
+  float moonGlow = pow(max(dot(dir, uMoon), 0.0), 36.0) * uNight * 0.20;
+  base += vec3(0.55, 0.68, 0.92) * moonGlow;
+  base = mix(base, vec3(0.88, 0.92, 1.0), moonBox * uNight);
+
+  // Crisp pinpoint stars on a 3D spherical grid, only when it is actually night.
+  if (uNight > 0.45 && dir.y > 0.02) {
     vec3 sd = normalize(dir);
-    vec3 cell = floor(sd * 20.0);
+    vec3 cell = floor(sd * 55.0);
     float h = hash3(cell);
-    if (h > 0.86) {
+    if (h > 0.94) {
       vec3 center = normalize(cell + vec3(0.5));
       float d = length(sd - center);
-      float star = smoothstep(0.07, 0.0, d);
-      float twinkle = 0.55 + 0.45 * sin(uTime * (1.6 + h * 3.0) + h * 40.0);
-      float bright = (h - 0.86) / 0.14;
-      base += vec3(0.85, 0.90, 1.0) * star * twinkle * bright * uNight;
+      float star = smoothstep(0.012, 0.002, d);
+      float twinkle = 0.7 + 0.3 * sin(uTime * (1.2 + h * 2.5) + h * 50.0);
+      float fade = smoothstep(0.02, 0.2, dir.y) * smoothstep(0.45, 0.85, uNight);
+      base += vec3(0.92, 0.95, 1.0) * star * twinkle * fade;
     }
+  }
+
+  // Soft Minecraft-style clouds drifting overhead, fading smoothly to the horizon.
+  if (dir.y > 0.08) {
+    vec2 uv = (dir.xz / dir.y) * 0.9 + vec2(uTime * 0.02, 0.0);
+    float c1 = valueNoise(uv);
+    float c2 = valueNoise(uv * 2.1 + 11.7);
+    float cloud = smoothstep(0.56, 0.72, c1 * 0.72 + c2 * 0.28);
+    float distFade = smoothstep(0.08, 0.38, dir.y);
+    vec3 cloudCol = mix(vec3(0.16, 0.20, 0.30), vec3(0.97, 0.98, 1.0), day);
+    base = mix(base, cloudCol, cloud * distFade * (0.78 * day + 0.24 * uNight));
   }
 
   outColor = vec4(base, 1.0);
@@ -1956,10 +2025,11 @@ let chatLines = 0;
 function addChat(message) {
   const line = document.createElement('div');
   line.className = 'line' + (message.overlay ? ' server' : '');
-  if (message.name && !message.overlay) {
+  const who = message.sender || message.name;
+  if (who && !message.overlay) {
     const name = document.createElement('span');
     name.className = 'name';
-    name.textContent = `<${message.name}> `;
+    name.textContent = `<${who}> `;
     line.appendChild(name);
   }
   line.appendChild(document.createTextNode(message.text || ''));
@@ -2605,13 +2675,46 @@ const MOB_BOXES = [
   { x0: 0.04,  y0: 0.0,  z0: -0.14, x1: 0.20,  y1: 0.52, z1: 0.14, tex: 'legs' },
 ];
 
+let entityMesh = null;
+
+function ensureEntityMesh(floatsNeeded) {
+  if (!entityMesh) {
+    const vao = gl.createVertexArray();
+    const vbo = gl.createBuffer();
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    const stride = 10 * 4;
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, stride, 12);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 1, gl.FLOAT, false, stride, 20);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 3, gl.FLOAT, false, stride, 24);
+    gl.enableVertexAttribArray(4);
+    gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 36);
+    gl.bindVertexArray(null);
+    entityMesh = { vao, vbo, data: new Float32Array(Math.max(floatsNeeded, 4096)) };
+  } else if (floatsNeeded > entityMesh.data.length) {
+    let cap = entityMesh.data.length;
+    while (cap < floatsNeeded) cap *= 2;
+    entityMesh.data = new Float32Array(cap);
+  }
+  return entityMesh;
+}
+
 function drawEntities(program, viewProj, eye, dn) {
   if (!player.entities.length) return;
-  const verts = [];
+  // Upper bound: each box has 6 faces * 6 vertices * 10 floats = 360 floats.
+  const maxFloats = player.entities.length * Math.max(PLAYER_BOXES.length, MOB_BOXES.length) * 360;
+  const mesh = ensureEntityMesh(maxFloats);
+  const out = mesh.data;
+  let offset = 0;
   for (const entity of player.entities) {
     if (player.entityId != null && entity.id === player.entityId) continue;
     const [ex, ey, ez] = entity.pos;
-    const dx = ex - eye[0], dz = ez - eye[2], dy = ey + 1 - eye[1];
+    const dx = ex - eye[0], dz = ez - eye[2];
     if (dx * dx + dz * dz > 1600) continue;
 
     const skin = entitySkinFor(entity);
@@ -2621,7 +2724,6 @@ function drawEntities(program, viewProj, eye, dn) {
     const sy = Math.sin(yaw), cy = Math.cos(yaw);
 
     for (const box of boxes) {
-      const slot = skin[isPlayer ? box.tex : box.tex];
       const slotFor = skin[box.tex];
       for (let fi = 0; fi < 6; fi++) {
         const f = FACES[fi];
@@ -2637,16 +2739,24 @@ function drawEntities(program, viewProj, eye, dn) {
           const wx = ex + lx * cy - lz * sy;
           const wz = ez + lx * sy + lz * cy;
           const uv = faceUv(f.axis, c);
-          verts.push(wx, ey + ly, wz, uv[0], uv[1], slotFor, nx, ny, nz, shade);
+          out[offset++] = wx;
+          out[offset++] = ey + ly;
+          out[offset++] = wz;
+          out[offset++] = uv[0];
+          out[offset++] = uv[1];
+          out[offset++] = slotFor;
+          out[offset++] = nx;
+          out[offset++] = ny;
+          out[offset++] = nz;
+          out[offset++] = shade;
         }
       }
     }
   }
 
-  if (!verts.length) return;
-  const data = new Float32Array(verts);
-  const part = upload(data);
-  if (!part) return;
+  if (!offset) return;
+  gl.bindBuffer(gl.ARRAY_BUFFER, mesh.vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, out.subarray(0, offset), gl.DYNAMIC_DRAW);
   gl.useProgram(program.program);
   gl.uniformMatrix4fv(program.uViewProj, false, viewProj);
   gl.uniform3f(program.uEye, eye[0], eye[1], eye[2]);
@@ -2657,11 +2767,9 @@ function drawEntities(program, viewProj, eye, dn) {
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, atlasTexture);
   gl.uniform1i(program.uAtlas, 0);
-  gl.bindVertexArray(part.vao);
-  gl.drawArrays(gl.TRIANGLES, 0, part.count);
+  gl.bindVertexArray(mesh.vao);
+  gl.drawArrays(gl.TRIANGLES, 0, offset / 10);
   gl.bindVertexArray(null);
-  gl.deleteBuffer(part.vbo);
-  gl.deleteVertexArray(part.vao);
 }
 
 // ------------------------------------------------------------------- start-up

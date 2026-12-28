@@ -89,11 +89,17 @@ pub enum Command {
     PlaceBlock { x: i32, y: i32, z: i32, face: Face },
     UseItem(Hand),
     Attack { entity_id: i32 },
+    /// Right-click an entity (trade with a villager, mount a horse, …) without
+    /// attacking it.
+    UseEntity { entity_id: i32, hand: Hand },
     Swing(Hand),
     Respawn,
     SetSprint(bool),
     SetSneak(bool),
     SetFlying(bool),
+    /// Ask the server for a different view distance (2–32 chunks).  The server
+    /// is free to clamp or ignore it.
+    SetViewDistance(i8),
     Jump,
     /// Creative-mode inventory write: hotbar slots 0..8.
     CreativeSlot { slot: i8, item: String, count: i8 },

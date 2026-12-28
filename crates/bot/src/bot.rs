@@ -58,10 +58,14 @@ pub struct BotConfig {
     pub protocol: ProtocolVersion,
     pub view_distance: i8,
     pub auth: Auth,
+    /// Send `Client Command: Perform Respawn` a second after dying.
     pub auto_respawn: bool,
     pub connect_timeout: Duration,
     /// stop the loop when the server kicks/errors us
     pub exit_on_disconnect: bool,
+    /// Emit [`Event::Tick`] every 1/20 s.  Off by default: the tick stream is
+    /// 20 messages a second and most consumers only care about world changes.
+    pub tick_events: bool,
 }
 
 impl Default for BotConfig {
@@ -75,6 +79,7 @@ impl Default for BotConfig {
             auto_respawn: true,
             connect_timeout: Duration::from_secs(10),
             exit_on_disconnect: false,
+            tick_events: false,
         }
     }
 }
@@ -506,6 +511,22 @@ impl Bot {
         self.send(Command::SetFlying(flying));
     }
 
+    /// Right-click an entity without attacking it (trade with a villager,
+    /// mount a horse, open a boat, …).
+    pub fn use_entity(&self, entity_id: i32, hand: Hand) {
+        self.send(Command::UseEntity { entity_id, hand });
+    }
+
+    /// Ask the server for a different view distance, in chunks (2–32).  The
+    /// server may clamp or ignore the request.
+    pub fn set_view_distance(&self, distance: i8) {
+        self.send(Command::SetViewDistance(distance));
+    }
+
+    pub fn view_distance(&self) -> i8 {
+        self.config.view_distance
+    }
+
     /// Put an item into a hotbar slot using the creative-mode protocol.
     pub fn creative_slot(&self, slot: i8, item: impl Into<String>, count: i8) {
         self.send(Command::CreativeSlot {
@@ -579,6 +600,11 @@ struct LoopState {
     /// where we were when the stuck counter last reset
     stuck_anchor: Vec3,
     stuck_ticks: u32,
+    /// mirror of the config flags the tick path needs
+    tick_events: bool,
+    auto_respawn: bool,
+    /// when set, the tick at or after this instant sends a respawn request
+    respawn_at: Option<Instant>,
 }
 
 fn run_loop(
@@ -604,6 +630,9 @@ fn run_loop(
         attack_cd: 0,
         stuck_anchor: Vec3::default(),
         stuck_ticks: 0,
+        tick_events: config.tick_events,
+        auto_respawn: config.auto_respawn,
+        respawn_at: None,
     };
     let mut last_tick = Instant::now();
     let mut running = true;
@@ -756,11 +785,29 @@ fn tick_once(
 ) {
     poll_digging(conn, st);
 
+    // Auto-respawn: wait a second after death, then ask the server.  The
+    // request is sent once per death; a successful respawn flips `alive` back
+    // and clears the timer.
+    {
+        let alive = shared.state.read().unwrap().alive;
+        if !alive && st.auto_respawn {
+            if st.respawn_at.is_none() {
+                st.respawn_at = Some(Instant::now() + Duration::from_secs(1));
+            }
+        } else if alive {
+            st.respawn_at = None;
+        }
+        if let Some(at) = st.respawn_at {
+            if Instant::now() >= at {
+                let (id, payload) = sb::client_command(0);
+                let _ = conn.write_packet(id, &payload);
+                st.respawn_at = None;
+            }
+        }
+    }
+
     if !ready_to_move(shared) {
-        shared.tick.fetch_add(1, Ordering::SeqCst);
-        let _ = ev_tx.send(Event::Tick {
-            tick: shared.tick.load(Ordering::SeqCst),
-        });
+        send_tick(shared, st, ev_tx);
         return;
     }
 
@@ -841,9 +888,18 @@ fn tick_once(
         st.ticks_since_send = 0;
     }
 
-    let _ = ev_tx.send(Event::Tick {
-        tick: shared.tick.load(Ordering::SeqCst),
-    });
+    send_tick(shared, st, ev_tx);
+}
+
+/// Emit [`Event::Tick`] — only when the caller opted in via
+/// [`BotConfig::tick_events`].  Without the opt-in the 20 Hz tick stream would
+/// flood the event queue of every consumer that does not drain it constantly.
+fn send_tick(shared: &Arc<BotShared>, st: &LoopState, ev_tx: &Sender<Event>) {
+    if st.tick_events {
+        let _ = ev_tx.send(Event::Tick {
+            tick: shared.tick.load(Ordering::SeqCst),
+        });
+    }
 }
 
 fn handle_command(
@@ -964,10 +1020,27 @@ fn handle_command(
             let _ = conn.write_packet(id, &payload);
         }
         Command::Attack { entity_id } => {
-            let (id, payload) = sb::interact(entity_id, 1, None);
+            let (id, payload) = sb::interact(entity_id, 1, None, 0);
             let _ = conn.write_packet(id, &payload);
             let (id, payload) = sb::swing_arm(0);
             let _ = conn.write_packet(id, &payload);
+        }
+        Command::UseEntity { entity_id, hand } => {
+            let hand = if hand == Hand::Off { 1 } else { 0 };
+            let (id, payload) = sb::interact(entity_id, 0, None, hand);
+            let _ = conn.write_packet(id, &payload);
+            let (id, payload) = sb::swing_arm(hand);
+            let _ = conn.write_packet(id, &payload);
+        }
+        Command::SetViewDistance(distance) => {
+            let distance = distance.clamp(2, 32);
+            let info = sb::ClientInformation {
+                view_distance: distance,
+                ..Default::default()
+            };
+            let (id, payload) = sb::client_information(&info);
+            let _ = conn.write_packet(id, &payload);
+            shared.state.write().unwrap().view_distance = distance as i32;
         }
         Command::Swing(hand) => {
             let (id, payload) = sb::swing_arm(if hand == Hand::Main { 0 } else { 1 });
@@ -1115,7 +1188,7 @@ fn drive_task(shared: &Arc<BotShared>, conn: &mut Connection, st: &mut LoopState
                 st.stuck_anchor = pos;
                 st.stuck_ticks = 0;
                 if st.attack_cd == 0 {
-                    let (id, payload) = sb::interact(entity_id, 1, None);
+                    let (id, payload) = sb::interact(entity_id, 1, None, 0);
                     let _ = conn.write_packet(id, &payload);
                     let (id, payload) = sb::swing_arm(0);
                     let _ = conn.write_packet(id, &payload);
@@ -1308,15 +1381,36 @@ fn handle_packet(
             z,
             yaw,
             pitch,
+            flags,
             teleport_id,
             ..
         } => {
             {
                 let mut state = shared.state.write().unwrap();
-                state.position = Vec3::new(x, y, z);
+                // Bits 0..2 are relative X/Y/Z, bits 3 and 4 relative yaw and
+                // pitch.  A relative teleport before we have a position is
+                // treated as absolute; that cannot happen with vanilla.
+                let (nx, ny, nz) = if state.has_position {
+                    (
+                        if flags & 0x01 != 0 { state.position.x + x } else { x },
+                        if flags & 0x02 != 0 { state.position.y + y } else { y },
+                        if flags & 0x04 != 0 { state.position.z + z } else { z },
+                    )
+                } else {
+                    (x, y, z)
+                };
+                state.position = Vec3::new(nx, ny, nz);
                 state.velocity = Vec3::default();
-                state.yaw = yaw.rem_euclid(360.0);
-                state.pitch = pitch;
+                state.yaw = if flags & 0x08 != 0 {
+                    (state.yaw + yaw).rem_euclid(360.0)
+                } else {
+                    yaw.rem_euclid(360.0)
+                };
+                state.pitch = if flags & 0x10 != 0 {
+                    (state.pitch + pitch).clamp(-90.0, 90.0)
+                } else {
+                    pitch
+                };
                 state.on_ground = false;
                 state.has_position = true;
             }
@@ -1386,8 +1480,14 @@ fn handle_packet(
                 });
             }
         }
-        Packet::SetCenterChunk { .. } | Packet::SetRenderDistance(_) => {}
-        Packet::SetDefaultSpawn { .. } => {}
+        Packet::SetCenterChunk { .. } => {}
+        Packet::SetRenderDistance(distance) => {
+            shared.state.write().unwrap().view_distance = distance;
+        }
+        Packet::SetDefaultSpawn { x, y, z, .. } => {
+            shared.state.write().unwrap().spawn =
+                Some(Vec3::new(x as f64, y as f64, z as f64));
+        }
         Packet::GameEvent { .. } => {}
         Packet::UpdateTime {
             world_age,
@@ -1401,11 +1501,21 @@ fn handle_packet(
         }
         Packet::Chat(message) => {
             let seq = shared.chat_seq.fetch_add(1, Ordering::SeqCst);
+            // Resolve the sender uuid through the tab list so the browser can
+            // show `<name> text` instead of a bare uuid.
+            let sender_name = message.sender.and_then(|uuid| {
+                let players = shared.players.read().unwrap();
+                players
+                    .get(&uuid)
+                    .map(|p| p.name.clone())
+                    .filter(|name| !name.is_empty())
+            });
             let entry = ChatEntry {
                 seq,
                 plain: message.plain,
                 raw_json: message.raw_json,
                 sender: message.sender,
+                sender_name,
                 overlay: message.overlay,
             };
             {

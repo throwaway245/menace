@@ -187,6 +187,7 @@ pub fn encode_state(
                 .with("sprinting", player.sprinting)
                 .with("entity_id", player.entity_id as i64)
                 .with("held_slot", player.held_slot as i64)
+                .with("view_distance", player.view_distance as i64)
                 .with("dimension", player.dimension.clone())
                 .with("time", player.world_time)
                 .with(
@@ -257,12 +258,21 @@ pub fn encode_hello(
         .to_string()
 }
 
-pub fn encode_chat(seq: u64, plain: &str, raw: &str, overlay: bool) -> String {
+pub fn encode_chat(
+    seq: u64,
+    plain: &str,
+    raw: &str,
+    sender: Option<&str>,
+    overlay: bool,
+) -> String {
     let mut msg = Json::obj()
         .with("t", "chat")
         .with("seq", seq as i64)
         .with("text", plain.to_string())
         .with("overlay", overlay);
+    if let Some(name) = sender {
+        msg = msg.with("sender", name.to_string());
+    }
     if let Ok(json) = Json::parse(raw) {
         msg = msg.with("component", json);
     }
