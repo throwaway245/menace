@@ -1060,20 +1060,19 @@ in float vShade;
 in vec3 vWorld;
 out vec4 outColor;
 void main() {
-  // Sample strictly inside the 16x16 atlas tile (1-texel inset) so water never
-  // bleeds into neighboring block textures; animate with a gentle shimmer.
+  // Sample cleanly inside the 16x16 atlas tile with no wrapping across tile
+  // edges, and add a gentle blue tint shimmer so water never flickers.
   float slot = floor(vTex);
   vec2 tile = vec2(slot - floor(slot / 32.0) * 32.0, floor(slot / 32.0)) * 16.0;
-  vec2 anim = fract(vec2(vUv.x, 1.0 - vUv.y + uTime * 0.03));
-  vec2 uv = (tile + anim * 13.0 + 1.5) / 512.0;
+  vec2 uv = (tile + vec2(vUv.x * 14.0 + 1.0, (1.0 - vUv.y) * 14.0 + 1.0)) / 512.0;
   vec4 tex = texture(uAtlas, uv);
+  float shimmer = 0.96 + 0.04 * sin(uTime * 1.8 + vWorld.x * 1.3 + vWorld.z * 1.1);
   vec3 viewDir = normalize(uEye - vWorld);
   float fresnel = pow(1.0 - max(dot(normalize(vNormal), viewDir), 0.0), 3.0);
   float fog = clamp((vDist - uFogNear) / (uFogFar - uFogNear), 0.0, 1.0);
-  vec3 base = tex.rgb * vShade * uLight;
-  // Soft sky reflection sheen at grazing angles on water surfaces.
-  base = mix(base, uFog * 1.06, fresnel * 0.28);
-  outColor = vec4(mix(base, uFog, fog * fog), clamp(tex.a * 0.78 + fresnel * 0.14, 0.0, 0.92));
+  vec3 base = tex.rgb * vShade * uLight * shimmer;
+  base = mix(base, uFog * 1.04, fresnel * 0.22);
+  outColor = vec4(mix(base, uFog, fog * fog), clamp(tex.a * 0.72 + fresnel * 0.12, 0.0, 0.9));
 }`;
 
 function compile(type, source) {
@@ -1211,30 +1210,30 @@ void main() {
   base += vec3(0.55, 0.68, 0.92) * moonGlow;
   base = mix(base, vec3(0.88, 0.92, 1.0), moonBox * uNight);
 
-  // Crisp pinpoint stars on a 3D spherical grid, only when it is actually night.
-  if (uNight > 0.45 && dir.y > 0.02) {
+  // Crisp pinpoint stars on a 3D spherical grid, only at night.
+  if (uNight > 0.55 && dir.y > 0.04) {
     vec3 sd = normalize(dir);
-    vec3 cell = floor(sd * 55.0);
+    vec3 cell = floor(sd * 90.0);
     float h = hash3(cell);
-    if (h > 0.94) {
+    if (h > 0.965) {
       vec3 center = normalize(cell + vec3(0.5));
       float d = length(sd - center);
-      float star = smoothstep(0.012, 0.002, d);
-      float twinkle = 0.7 + 0.3 * sin(uTime * (1.2 + h * 2.5) + h * 50.0);
-      float fade = smoothstep(0.02, 0.2, dir.y) * smoothstep(0.45, 0.85, uNight);
-      base += vec3(0.92, 0.95, 1.0) * star * twinkle * fade;
+      float star = smoothstep(0.0045, 0.0012, d);
+      float twinkle = 0.78 + 0.22 * sin(uTime * (1.0 + h * 2.0) + h * 50.0);
+      float fade = smoothstep(0.04, 0.22, dir.y) * smoothstep(0.55, 0.9, uNight);
+      base += vec3(0.95, 0.97, 1.0) * star * twinkle * fade;
     }
   }
 
-  // Soft Minecraft-style clouds drifting overhead, fading smoothly to the horizon.
-  if (dir.y > 0.08) {
-    vec2 uv = (dir.xz / dir.y) * 0.9 + vec2(uTime * 0.02, 0.0);
+  // Soft overhead clouds, fading cleanly well before the horizon.
+  if (dir.y > 0.14) {
+    vec2 uv = (dir.xz / dir.y) * 0.75 + vec2(uTime * 0.015, 0.0);
     float c1 = valueNoise(uv);
-    float c2 = valueNoise(uv * 2.1 + 11.7);
-    float cloud = smoothstep(0.56, 0.72, c1 * 0.72 + c2 * 0.28);
-    float distFade = smoothstep(0.08, 0.38, dir.y);
-    vec3 cloudCol = mix(vec3(0.16, 0.20, 0.30), vec3(0.97, 0.98, 1.0), day);
-    base = mix(base, cloudCol, cloud * distFade * (0.78 * day + 0.24 * uNight));
+    float c2 = valueNoise(uv * 2.0 + 11.7);
+    float cloud = smoothstep(0.58, 0.76, c1 * 0.72 + c2 * 0.28);
+    float distFade = smoothstep(0.14, 0.45, dir.y);
+    vec3 cloudCol = mix(vec3(0.12, 0.15, 0.24), vec3(0.97, 0.98, 1.0), day);
+    base = mix(base, cloudCol, cloud * distFade * (0.72 * day + 0.18 * uNight));
   }
 
   outColor = vec4(base, 1.0);
