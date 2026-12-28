@@ -233,16 +233,28 @@ fn handle_http(
         }
         path if path.starts_with("/assets/") => {
             let name = &path["/assets/".len()..];
-            match BINARY_ASSETS.iter().find(|(n, _, _)| *n == name) {
-                Some((_, content_type, bytes)) => {
-                    let _ = http::write_response(
-                        &mut stream,
-                        &Response::ok(content_type, bytes.to_vec()),
-                    );
+            if let Some((_, content_type, bytes)) = BINARY_ASSETS.iter().find(|(n, _, _)| *n == name)
+            {
+                let _ = http::write_response(
+                    &mut stream,
+                    &Response::ok(content_type, bytes.to_vec()),
+                );
+            } else if (name.starts_with("entity/") || name.starts_with("armor/"))
+                && name.ends_with(".png")
+                && !name.contains("..")
+                && !name.contains('\\')
+            {
+                let disk = format!("{}{}", concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/assets/"), name);
+                match std::fs::read(&disk) {
+                    Ok(bytes) => {
+                        let _ = http::write_response(&mut stream, &Response::ok("image/png", bytes));
+                    }
+                    Err(_) => {
+                        let _ = http::write_response(&mut stream, &Response::not_found());
+                    }
                 }
-                None => {
-                    let _ = http::write_response(&mut stream, &Response::not_found());
-                }
+            } else {
+                let _ = http::write_response(&mut stream, &Response::not_found());
             }
         }
         "/style.css" => {

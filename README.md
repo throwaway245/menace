@@ -34,7 +34,12 @@ Works today, against a vanilla **1.20.1 (protocol 763)** server:
 * movement (walk / sprint / sneak / jump / fly), server-side position corrections
 * digging (survival break times *and* creative instant break), placing, hotbar, creative inventory
 * chat, player list, entity spawn/move, health, deaths, respawn, world time
-* a browser client: WebGL2 renderer, mouse-look, WASD, dig/place, chat, hotbar, block palette
+* a browser client: WebGL2 renderer with Minecraft-accurate sky/clouds/stars,
+  exact box-UV entity models & animations, XP bar with centered level, mouse-look,
+  WASD, dig/place, chat, hotbar, block palette
+* local asset extractor (`tools/build_entity_assets.py`) to pull real 1.20.1
+  entity & armor textures from a user-supplied client jar into gitignored
+  `web/assets/entity/` and `web/assets/armor/`
 * a Rust library (`menace-bot`) with events and commands, plus a headless REPL in the CLI
 
 Not implemented (yet): other protocol versions, block *textures* (colours are derived from
@@ -154,6 +159,10 @@ second-ish while the client runs — useful when something looks stuck.
   tests check a dig or a place actually reached the server
 * if the browser refuses pointer lock (embedded previews do), hold a mouse button and drag to
   look around — clicks still dig and place
+* **real entity & armor textures**: run `python3 tools/build_entity_assets.py /path/to/1.20.1.jar`
+  to extract official 1.20.1 entity skins (steve, zombie, skeleton, creeper, pig, cow, etc.)
+  and armor layers into `web/assets/entity/` and `web/assets/armor/` (gitignored). The gateway
+  serves them from disk automatically when present.
 
 ---
 
@@ -230,10 +239,10 @@ snapshot. It is written to be safe to re-run against the same world.
 
 ![the browser client](docs/screenshot.png)
 
-*The WebGL2 client on a vanilla 1.20.1 world: grass, water pool, oak planks,
-glass, cobblestone, door, drifting clouds, starry sky, and the HUD (hearts,
-hunger, hotbar, crosshair). Captured through headless Chromium with SwiftShader
-WebGL2.*
+*The WebGL2 client on a vanilla 1.20.1 world showing entities (zombie and
+skeleton), water pool, oak planks, glass, cobblestone, oak door, pinpoint
+stars, XP bar with centered green level, hearts, hunger, hotbar, and crosshair.
+Captured through headless Chromium with SwiftShader WebGL2.*
 
 ![the block under the crosshair, outlined](docs/outline.png)
 
