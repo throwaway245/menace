@@ -157,6 +157,10 @@ JSON commands, applied as bot commands:
 {"t":"goto","x":100,"z":-40}
 {"t":"fly","on":true}
 {"t":"attack","id":42}
+{"t":"order","kind":"move","x":10,"y":64,"z":-3}     // top-down click orders:
+{"t":"order","kind":"attack","id":42}                 //   walk to, hit, or use
+{"t":"order","kind":"use","x":10,"y":64,"z":-3}
+{"t":"cancel_order"}
 {"t":"respawn"}
 {"t":"disconnect"}
 ```

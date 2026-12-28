@@ -59,8 +59,23 @@ impl Face {
     }
 }
 
+/// A click order: the bot paths to it and acts when it gets there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Task {
+    /// Walk to a block position (feet on the standable cell `x, y, z`).
+    MoveTo { x: i32, y: i32, z: i32 },
+    /// Walk within reach of a live entity and hit it, repeatedly.
+    Attack { entity_id: i32 },
+    /// Walk within reach of a block and right-click it (opens chests, levers…).
+    Use { x: i32, y: i32, z: i32 },
+}
+
 #[derive(Clone, Debug)]
 pub enum Command {
+    /// Start a click order (replaces any previous one).
+    Order(Task),
+    /// Drop the current order and stop.
+    CancelOrder,
     /// Replace the movement input (cleared automatically after `ticks` if set).
     SetInput(Input),
     /// Walk to a horizontal position, jumping over obstacles.

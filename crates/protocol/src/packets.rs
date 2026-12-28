@@ -314,6 +314,12 @@ pub enum Packet {
         item_id: i32,
         count: i8,
     },
+    /// Whole inventory of a window (`Set Container Content`).  Each slot is
+    /// `(item id, count)`; an empty slot is `(0, 0)`.
+    WindowItems {
+        window_id: u8,
+        slots: Vec<(i32, i8)>,
+    },
     OpenScreen {
         window_id: u8,
         menu_type: i32,
@@ -380,6 +386,7 @@ impl Packet {
             Packet::RemoveEntities(_) => "RemoveEntities",
             Packet::SetHeldItem(_) => "SetHeldItem",
             Packet::SetContainerSlot { .. } => "SetContainerSlot",
+            Packet::WindowItems { .. } => "WindowItems",
             Packet::OpenScreen { .. } => "OpenScreen",
             Packet::CloseContainer(_) => "CloseContainer",
             Packet::PluginMessage { .. } => "PluginMessage",
@@ -688,12 +695,22 @@ pub fn play_packet(id: i32, data: &[u8], section_count: usize) -> Result<Packet>
             Packet::RemoveEntities(ids)
         }
         clientbound::play::SET_HELD_ITEM => Packet::SetHeldItem(r.i8()?),
+        clientbound::play::SET_CONTAINER_CONTENT => {
+            let window_id = r.u8()?;
+            let _state_id = r.varint()?;
+            let n = r.varint()?;
+            let mut slots = Vec::new();
+            for _ in 0..n.max(0) {
+                slots.push(read_slot(&mut r)?);
+            }
+            let _carried = read_slot(&mut r)?;
+            Packet::WindowItems { window_id, slots }
+        }
         clientbound::play::SET_CONTAINER_SLOT => {
             let window_id = r.u8()?;
             let state_id = r.varint()?;
             let slot = r.i16()?;
-            let item_id = r.varint()?;
-            let count = r.i8()?;
+            let (item_id, count) = read_slot(&mut r)?;
             Packet::SetContainerSlot {
                 window_id,
                 state_id,
@@ -954,4 +971,23 @@ mod tests {
             other => panic!("expected PlayerInfoUpdate, got {other:?}"),
         }
     }
+}
+
+/// One inventory `Slot` as sent on the wire: a present flag, then (when
+/// present) the item id, the count and an optional NBT tag.  Returns
+/// `(item id, count)`, and `(0, 0)` for an empty slot.
+fn read_slot(r: &mut Reader<'_>) -> Result<(i32, i8)> {
+    if !r.bool()? {
+        return Ok((0, 0));
+    }
+    let item_id = r.varint()?;
+    let count = r.i8()?;
+    // NBT follows; TAG_End (0x00) means there is none.
+    if r.peek().first() == Some(&0) {
+        r.u8()?;
+    } else {
+        let (_, used) = crate::chunk::decode_nbt_any(r)?;
+        r.take(used)?;
+    }
+    Ok((item_id, count))
 }

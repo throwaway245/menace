@@ -267,6 +267,9 @@ pub fn interact(entity_id: i32, kind: i32, target: Option<(f32, f32, f32)>) -> B
     if kind == 0 || kind == 2 {
         w.varint(0); // main hand
     }
+    // every variant ends with the "sneaking" flag (1.16+); the server reads
+    // past the end of the packet without it, which disconnects the client
+    w.bool(false);
     finish(w, serverbound::play::INTERACT)
 }
 

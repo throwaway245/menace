@@ -31,6 +31,16 @@ pub const PLAYER_HEIGHT: f64 = 1.8;
 pub fn tick(world: &World, state: &mut PlayerState, input: &Input) -> bool {
     let before = (state.position, state.yaw, state.pitch, state.on_ground);
 
+    // Hold still until the chunk under the player has arrived. Otherwise a
+    // teleport into unloaded terrain lets gravity pull the player through the
+    // void (the client then reports a position far below the world).
+    if !state.flying
+        && !world.has_chunk_at(state.position.x.floor() as i32, state.position.z.floor() as i32)
+    {
+        state.velocity = Vec3::default();
+        return false;
+    }
+
     if let Some(yaw) = input.yaw {
         state.yaw = yaw.rem_euclid(360.0);
     }
@@ -253,7 +263,8 @@ pub fn look_vector(yaw: f32, pitch: f32) -> (f64, f64, f64) {
 pub fn yaw_to(from: Vec3, to: Vec3) -> f32 {
     let dx = to.x - from.x;
     let dz = to.z - from.z;
-    (dx.atan2(dz).to_degrees() as f32).rem_euclid(360.0)
+    // the forward vector is (-sin yaw, cos yaw), so x has to be negated here
+    ((-dx).atan2(dz).to_degrees() as f32).rem_euclid(360.0)
 }
 
 /// Pitch (degrees) that points from `from` to `to`.
@@ -283,6 +294,17 @@ mod tests {
             }
         }
         world
+    }
+
+    #[test]
+    fn holds_still_without_loaded_chunk() {
+        let world = World::new(-64, 384);
+        let mut state = PlayerState::default();
+        state.position = Vec3::new(64.5, 150.0, -1.5);
+        for _ in 0..40 {
+            tick(&world, &mut state, &Input::default());
+        }
+        assert_eq!(state.position.y, 150.0);
     }
 
     #[test]
@@ -404,5 +426,18 @@ mod tests {
         assert!((yaw_to(from, to) - 0.0).abs() < 1e-3);
         let (dx, dy, dz) = look_vector(0.0, 0.0);
         assert!((dz - 1.0).abs() < 1e-6 && dx.abs() < 1e-6 && dy.abs() < 1e-6);
+    }
+
+    #[test]
+    fn yaw_points_at_any_direction() {
+        let from = Vec3::new(5.0, 0.0, 5.0);
+        for (tx, tz) in [(15.0, 5.0), (-5.0, 5.0), (5.0, -5.0), (-3.0, -9.0), (12.0, 1.0)] {
+            let to = Vec3::new(tx, 0.0, tz);
+            let yaw = yaw_to(from, to) as f64;
+            let (lx, _, lz) = look_vector(yaw as f32, 0.0);
+            let (ex, ez) = (to.x - from.x, to.z - from.z);
+            let len = (ex * ex + ez * ez).sqrt();
+            assert!((lx - ex / len).abs() < 1e-4 && (lz - ez / len).abs() < 1e-4, "target ({tx},{tz}) yaw {yaw}");
+        }
     }
 }

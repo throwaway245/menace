@@ -117,6 +117,9 @@ second-ish while the client runs — useful when something looks stuck.
 
 ### Browser client details
 
+* **top-down view**: press `V` to switch. Left click walks to a spot, attacks a mob
+  you click, or walks up to and right-clicks a chest (or other container/lever/door)
+  you click. The bot paths around walls with A*; keyboard movement cancels an order.
 * render distance is adjustable in the URL: `http://localhost:8080/?rd=6`
   (lower it on slow GPUs; `&auto=1` skips the intro overlay, `&fov=80` changes FOV)
 * the palette strip above the hotbar fills hotbar slots with creative items —

@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use menace_bot::{Bot, Command, Face, Input};
+use menace_bot::{Bot, Command, Face, Input, Task};
 use menace_json::Json;
 
 use http::{HttpServer, Request, Response};
@@ -38,6 +38,19 @@ use http::{HttpServer, Request, Response};
 const INDEX_HTML: &str = include_str!("../../../web/index.html");
 const APP_JS: &str = include_str!("../../../web/app.js");
 const STYLE_CSS: &str = include_str!("../../../web/style.css");
+// Block texture atlas and index, built from the official client jar by
+// tools/build_assets.py.  Embedded so the gateway stays a single binary.
+/// Binary assets under `/assets/`: block and item atlases, the GUI sprite
+/// sheets (hotbar, hearts, crosshair) and the font.  Path, type, bytes.
+const BINARY_ASSETS: &[(&str, &str, &[u8])] = &[
+    ("atlas.png", "image/png", include_bytes!("../../../web/assets/atlas.png")),
+    ("atlas.json", "application/json; charset=utf-8", include_bytes!("../../../web/assets/atlas.json")),
+    ("items.png", "image/png", include_bytes!("../../../web/assets/items.png")),
+    ("items.json", "application/json; charset=utf-8", include_bytes!("../../../web/assets/items.json")),
+    ("gui/widgets.png", "image/png", include_bytes!("../../../web/assets/gui/widgets.png")),
+    ("gui/icons.png", "image/png", include_bytes!("../../../web/assets/gui/icons.png")),
+    ("font/ascii.png", "image/png", include_bytes!("../../../web/assets/font/ascii.png")),
+];
 
 /// Web assets live in `web/` at the repo root.  Release builds embed them (the
 /// binary is then self-contained); debug builds prefer the files on disk so the
@@ -217,6 +230,20 @@ fn handle_http(
                     asset("app.js", APP_JS),
                 ),
             );
+        }
+        path if path.starts_with("/assets/") => {
+            let name = &path["/assets/".len()..];
+            match BINARY_ASSETS.iter().find(|(n, _, _)| *n == name) {
+                Some((_, content_type, bytes)) => {
+                    let _ = http::write_response(
+                        &mut stream,
+                        &Response::ok(content_type, bytes.to_vec()),
+                    );
+                }
+                None => {
+                    let _ = http::write_response(&mut stream, &Response::not_found());
+                }
+            }
         }
         "/style.css" => {
             let _ = http::write_response(
@@ -452,6 +479,33 @@ fn handle_client_message(bot: &Arc<Bot>, text: &str) {
                 bot.goto(x, z);
             }
         }
+        // click orders from the top-down view
+        "order" => {
+            let task = match json.get("kind").and_then(|v| v.as_str()) {
+                Some("move") => match (int("x"), int("y"), int("z")) {
+                    (Some(x), Some(y), Some(z)) => Some(Task::MoveTo {
+                        x: x as i32,
+                        y: y as i32,
+                        z: z as i32,
+                    }),
+                    _ => None,
+                },
+                Some("attack") => int("id").map(|id| Task::Attack { entity_id: id as i32 }),
+                Some("use") => match (int("x"), int("y"), int("z")) {
+                    (Some(x), Some(y), Some(z)) => Some(Task::Use {
+                        x: x as i32,
+                        y: y as i32,
+                        z: z as i32,
+                    }),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(task) = task {
+                bot.order(task);
+            }
+        }
+        "cancel_order" => bot.cancel_order(),
         "look" => {
             if let (Some(yaw), Some(pitch)) = (num("yaw"), num("pitch")) {
                 bot.look(yaw as f32, pitch as f32);
@@ -627,7 +681,15 @@ fn pump_loop(bot: Arc<Bot>, clients: Arc<Mutex<Vec<Client>>>, shutdown: Arc<Atom
             ptrace(12);
             let snapshot = bot.shared().snapshot();
             ptrace(13);
-            let entities: Vec<_> = snapshot.entities.values().cloned().collect();
+            // Nearest first: the cap below must drop far-away entities, not the
+            // ones the player can click on.
+            let here = snapshot.player.position;
+            let mut entities: Vec<_> = snapshot.entities.values().cloned().collect();
+            entities.sort_by(|a, b| {
+                let da = a.position.distance_to(here);
+                let db = b.position.distance_to(here);
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            });
             let players: Vec<_> = snapshot.players.values().cloned().collect();
             let json = proto::encode_state(
                 &snapshot.player,

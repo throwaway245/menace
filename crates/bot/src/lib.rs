@@ -28,11 +28,12 @@
 
 pub mod bot;
 pub mod events;
+pub mod path;
 pub mod physics;
 pub mod state;
 
 pub use bot::{ping, split_addr, Auth, Bot, BotConfig, BotError, BotShared, TICK_MS};
-pub use events::{BlockChange, Command, Event, Face, Hand};
+pub use events::{BlockChange, Command, Event, Face, Hand, Task};
 pub use physics::{look_vector, pitch_to, yaw_to};
 pub use state::{
     ChatEntry, Entity, Input, ItemStack, PlayerInfo, PlayerState, Snapshot, Uuid, Vec3,
