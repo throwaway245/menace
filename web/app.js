@@ -797,12 +797,12 @@ function queueMesh(cx, cz) {
 
 // ------------------------------------------------------------------- geometry
 const FACES = [
-  { n: [0, 1, 0], v: [[0, 1, 0], [0, 1, 1], [1, 1, 1], [1, 1, 0]], shade: 1.0, axis: 1, pos: 1 },
+  { n: [0, 1, 0],  v: [[0, 1, 0], [0, 1, 1], [1, 1, 1], [1, 1, 0]], shade: 1.0,  axis: 1, pos: 1 },
   { n: [0, -1, 0], v: [[0, 0, 1], [0, 0, 0], [1, 0, 0], [1, 0, 1]], shade: 0.52, axis: 1, pos: 0 },
-  { n: [0, 0, 1], v: [[1, 0, 1], [0, 0, 1], [0, 1, 1], [1, 1, 1]], shade: 0.82, axis: 2, pos: 1 },
-  { n: [0, 0, -1], v: [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], shade: 0.74, axis: 2, pos: 0 },
-  { n: [1, 0, 0], v: [[1, 0, 0], [1, 0, 1], [1, 1, 1], [1, 1, 0]], shade: 0.92, axis: 0, pos: 1 },
-  { n: [-1, 0, 0], v: [[0, 0, 1], [0, 0, 0], [0, 1, 0], [0, 1, 1]], shade: 0.68, axis: 0, pos: 0 },
+  { n: [0, 0, 1],  v: [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]], shade: 0.82, axis: 2, pos: 1 },
+  { n: [0, 0, -1], v: [[1, 0, 0], [0, 0, 0], [0, 1, 0], [1, 1, 0]], shade: 0.74, axis: 2, pos: 0 },
+  { n: [1, 0, 0],  v: [[1, 0, 1], [1, 0, 0], [1, 1, 0], [1, 1, 1]], shade: 0.92, axis: 0, pos: 1 },
+  { n: [-1, 0, 0], v: [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]], shade: 0.68, axis: 0, pos: 0 },
 ];
 
 const QUAD_ORDER = [0, 1, 2, 0, 2, 3];
@@ -2466,7 +2466,7 @@ function draw() {
     : lookAt(eyeArr, [
       eye[0] + forward[0], eye[1] + forward[1], eye[2] + forward[2],
     ], [0, 1, 0]);
-  const projMatrix = perspective((view.fov * Math.PI) / 180, width / height, 0.08, 400);
+  const projMatrix = perspective((view.fov * Math.PI) / 180, width / height, 0.2, 320);
   const viewProj = multiply(projMatrix, viewMatrix);
 
   const fogFar = view.renderDistance * 16;
