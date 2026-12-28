@@ -945,7 +945,7 @@ function meshChunk(cx, cz) {
             else if (face.axis === 1 && ly > 0 && ly < 15) neighbour = data[i + (face.n[1] << 8)];
             else if (face.axis === 2 && lz > 0 && lz < 15) neighbour = data[i + (face.n[2] << 4)];
             else neighbour = blockAt(x + face.n[0], y + face.n[1], z + face.n[2]);
-            if (opaqueOf[neighbour] === 1 || (neighbour === state && !transparent && !isCutout)) continue;
+            if (opaqueOf[neighbour] === 1 || (neighbour === state && !isCutout)) continue;
           }
           const shade = face.shade * jitter;
           const slot = fi === 0 ? topTex[state] : fi === 1 ? botTex[state] : sideTex[state];
