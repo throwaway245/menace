@@ -114,6 +114,14 @@ pub struct PlayerState {
     /// monotonically increasing tick counter of the client loop
     pub tick: u64,
     pub ping: i64,
+    /// Kind of the active click order: "" when idle, else "move", "attack", "use".
+    pub task: String,
+    /// Human-readable target of the active order (entity kind, block name…).
+    pub task_detail: String,
+    /// The last thing the bot wants the user to see ("arrived", "opened Chest"…).
+    pub notice: String,
+    /// Bumped on every new notice so a client can show each one once.
+    pub notice_seq: u64,
 }
 
 impl Default for PlayerState {
@@ -146,6 +154,10 @@ impl Default for PlayerState {
             has_position: false,
             tick: 0,
             ping: 0,
+            task: String::new(),
+            task_detail: String::new(),
+            notice: String::new(),
+            notice_seq: 0,
         }
     }
 }

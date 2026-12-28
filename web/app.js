@@ -409,7 +409,61 @@ function makeTexture(name, face) {
 /// Assign an atlas slot to a (name, face) pair, generating it on first use.
 /// Returns 0 (a valid but empty slot) if the atlas is full — a non-fatal
 /// degradation.
+// ---- official atlas (tools/build_assets.py, served at /assets/)
+// When it has loaded, block faces are copied from the game's own textures.
+// Anything it does not cover falls back to the procedural painter below.
+let officialAtlas = null;        // { img, blocks } once loaded
+let officialReady = false;       // set once the attempt has finished
+let pendingBlockTable = null;    // block table that arrived before the atlas
+const officialSlots = new Map(); // official tile index -> runtime slot
+
+function loadOfficialAtlas() {
+  const image = new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = '/assets/atlas.png';
+  });
+  const index = fetch('/assets/atlas.json').then((r) => {
+    if (!r.ok) throw new Error('atlas.json ' + r.status);
+    return r.json();
+  });
+  Promise.all([image, index])
+    .then(([img, json]) => { officialAtlas = { img, blocks: json.blocks }; })
+    .catch(() => { /* no official atlas: procedural textures only */ })
+    .finally(() => {
+      officialReady = true;
+      if (pendingBlockTable) {
+        decodeBlockTable(pendingBlockTable);
+        pendingBlockTable = null;
+      }
+    });
+}
+
+/// Runtime slot holding official atlas tile `tile`, copied on first use.
+function officialTileSlot(tile) {
+  const cached = officialSlots.get(tile);
+  if (cached !== undefined) return cached;
+  if (atlasSlots >= SLOTS_PER_ATLAS) return 0;
+  const slot = atlasSlots++;
+  officialSlots.set(tile, slot);
+  const dx = (slot % SLOTS_PER_ROW) * TEX_SIZE;
+  const dy = Math.floor(slot / SLOTS_PER_ROW) * TEX_SIZE;
+  const sx = (tile % SLOTS_PER_ROW) * TEX_SIZE;
+  const sy = Math.floor(tile / SLOTS_PER_ROW) * TEX_SIZE;
+  atlasCtx.drawImage(officialAtlas.img, sx, sy, TEX_SIZE, TEX_SIZE, dx, dy, TEX_SIZE, TEX_SIZE);
+  atlasDirty = true;
+  return slot;
+}
+
 function textureSlotFor(name, face) {
+  if (officialAtlas) {
+    const tiles = officialAtlas.blocks[name];
+    if (tiles) {
+      const tile = face === 'top' ? tiles[0] : face === 'side' ? tiles[1] : tiles[2];
+      return officialTileSlot(tile);
+    }
+  }
   const key = name + ':' + face;
   const cached = textureSlotCache.get(key);
   if (cached !== undefined) return cached;
@@ -1356,6 +1410,9 @@ const view = {
   fov: 70,
 };
 
+/// Top-down "Dungeons" view: a fixed angle above the player; left click orders.
+const topDown = { on: false, distance: 24, elevation: 58 };
+
 function forwardVector(yaw, pitch) {
   const y = (yaw * Math.PI) / 180, p = (pitch * Math.PI) / 180;
   return [-Math.sin(y) * Math.cos(p), -Math.sin(p), Math.cos(y) * Math.cos(p)];
@@ -1426,7 +1483,9 @@ function connect() {
 function handleBinary(dv) {
   const kind = dv.getUint8(0);
   if (kind === 0x10) {
-    decodeBlockTable(dv.buffer);
+    // the faces come from the official atlas, so wait for it
+    if (officialReady) decodeBlockTable(dv.buffer);
+    else pendingBlockTable = dv.buffer;
   } else if (kind === 0x01) {
     decodeChunk(dv.buffer);
   } else if (kind === 0x02) {
@@ -1524,6 +1583,7 @@ function onState(message) {
       view.pitch = player.pitch;
     }
   }
+  updateOrderUi(p);
   if (typeof p.held_slot === 'number' && p.held_slot >= 0 && p.held_slot < 9) {
     heldSlot = p.held_slot;
   }
@@ -1608,6 +1668,7 @@ window.addEventListener('keydown', (event) => {
   if (event.code === 'KeyT') { event.preventDefault(); openChat(); return; }
   if (event.code === 'KeyF') { net.send({ t: 'fly', enabled: !player.flying }); return; }
   if (event.code === 'KeyR') { net.send({ t: 'respawn' }); return; }
+  if (event.code === 'KeyV') { event.preventDefault(); toggleTopDown(); return; }
   if (event.code === 'F1') { event.preventDefault(); toggleHud(); return; }
   if (event.code === 'F3') { event.preventDefault(); toggleDebug(); return; }
   if (event.code === 'Grave' || event.code === 'Backquote') { event.preventDefault(); togglePalette(); return; }
@@ -1628,7 +1689,7 @@ window.addEventListener('keyup', (event) => {
 });
 
 canvas.addEventListener('click', () => {
-  if (!pointer.locked) requestLock();
+  if (!pointer.locked && !topDown.on) requestLock();
 });
 document.getElementById('play').addEventListener('click', () => {
   requestLock();
@@ -1648,6 +1709,7 @@ window.addEventListener('mousemove', (event) => {
 
 // Without pointer lock the left button both digs and drags the view.
 canvas.addEventListener('pointerdown', (event) => {
+  if (topDown.on) return;
   if (!pointer.locked && event.button === 0) pointer.dragging = true;
   if (!pointer.locked) requestLock();
 });
@@ -1659,6 +1721,11 @@ let mining = false;
 let placeTimer = 0;
 
 canvas.addEventListener('mousedown', (event) => {
+  if (topDown.on) {
+    if (event.button === 0) topDownClick(event);
+    event.preventDefault();
+    return;
+  }
   // Dig/place even when pointer lock is unavailable — otherwise the client is
   // unusable inside an iframe, which is exactly where people try it first.
   if (event.button === 0) { mining = true; doDig(); }
@@ -1670,11 +1737,171 @@ window.addEventListener('mouseup', (event) => {
   if (event.button === 0) mining = false;
 });
 canvas.addEventListener('contextmenu', (event) => event.preventDefault());
+canvas.addEventListener('wheel', (event) => {
+  if (!topDown.on) return;
+  event.preventDefault();
+  topDown.distance = clamp(topDown.distance + Math.sign(event.deltaY) * 2, 10, 48);
+}, { passive: false });
+
+// ------------------------------------------------------------- top-down view
+// Click orders: the server paths to the spot and acts there. Keyboard input
+// still works in this view and cancels the current order.
+
+const orderStatusEl = document.getElementById('orderStatus');
+const orderNoticeEl = document.getElementById('orderNotice');
+let lastNoticeSeq = null;
+let noticeTimer = 0;
+
+function showNotice(text, ms = 1800) {
+  orderNoticeEl.textContent = text;
+  orderNoticeEl.classList.add('show');
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => orderNoticeEl.classList.remove('show'), ms);
+}
+
+const ORDER_NAMES = { move: 'moving', attack: 'attacking', use: 'using' };
+
+function updateOrderUi(p) {
+  if (typeof p.notice_seq === 'number' && p.notice_seq !== lastNoticeSeq) {
+    if (lastNoticeSeq !== null && p.notice) showNotice(p.notice);
+    lastNoticeSeq = p.notice_seq;
+  }
+  if (p.task) {
+    orderStatusEl.textContent = `${ORDER_NAMES[p.task] || p.task} ${p.task_detail || ''}`.trim();
+    orderStatusEl.hidden = false;
+  } else {
+    orderStatusEl.hidden = true;
+  }
+}
+
+function toggleTopDown() {
+  topDown.on = !topDown.on;
+  if (topDown.on && pointer.locked && document.exitPointerLock) document.exitPointerLock();
+  showNotice(topDown.on
+    ? 'top-down: left click to move, attack or open · V for first person'
+    : 'first person · V for top-down', 2600);
+}
+
+/// Camera basis and projection constants for the top-down view.
+function topDownBasis() {
+  const width = canvas.clientWidth, height = canvas.clientHeight;
+  const e = view.eye, t = view.target;
+  let f = [t[0] - e[0], t[1] - e[1], t[2] - e[2]];
+  const fl = Math.hypot(...f) || 1;
+  f = f.map((v) => v / fl);
+  let r = [-f[2], 0, f[0]];
+  const rl = Math.hypot(...r) || 1;
+  r = r.map((v) => v / rl);
+  const u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+  return { e, f, r, u, width, height, tanHalf: Math.tan((view.fov * Math.PI) / 360), aspect: width / height };
+}
+
+/// Ray through a canvas pixel, as {origin, dir}.
+function topDownRay(mx, my) {
+  const b = topDownBasis();
+  const nx = ((mx / b.width) * 2 - 1) * b.tanHalf * b.aspect;
+  const ny = (1 - (my / b.height) * 2) * b.tanHalf;
+  const d = [0, 1, 2].map((i) => b.f[i] + b.r[i] * nx + b.u[i] * ny);
+  const dl = Math.hypot(...d) || 1;
+  return { origin: b.e, dir: d.map((v) => v / dl) };
+}
+
+/// Project a world point to canvas pixels, or null when it is behind the camera.
+function projectTopDown(b, p) {
+  const v = [p[0] - b.e[0], p[1] - b.e[1], p[2] - b.e[2]];
+  const depth = v[0] * b.f[0] + v[1] * b.f[1] + v[2] * b.f[2];
+  if (depth <= 0.1) return null;
+  const sx = (v[0] * b.r[0] + v[1] * b.r[1] + v[2] * b.r[2]) / (depth * b.tanHalf * b.aspect);
+  const sy = (v[0] * b.u[0] + v[1] * b.u[1] + v[2] * b.u[2]) / (depth * b.tanHalf);
+  return { x: ((sx + 1) / 2) * b.width, y: ((1 - sy) / 2) * b.height };
+}
+
+/// The entity under a canvas pixel, if any (nearest to the click within 30 px).
+function pickEntity(mx, my) {
+  const b = topDownBasis();
+  let best = null, bestDist = 30;
+  for (const entity of player.entities) {
+    if (player.entityId != null && entity.id === player.entityId) continue;
+    if (entity.kind === 'item' || entity.kind === 'experience_orb') continue;
+    const [x, y, z] = entity.pos;
+    const screen = projectTopDown(b, [x, y + 0.9, z]);
+    if (!screen) continue;
+    const dist = Math.hypot(screen.x - mx, screen.y - my);
+    if (dist < bestDist) { best = entity; bestDist = dist; }
+  }
+  return best;
+}
+
+function isSolidState(id) {
+  return id > 0 && (stateFlags(id) & FLAG_SOLID) !== 0;
+}
+
+const INTERACTABLE = /chest|barrel|furnace|crafting|lever|door|shulker|hopper|dispenser|dropper|smoker|anvil|enchanting|button|trapdoor|bed|fence_gate/;
+
+/// Feet height of a standable cell in column x,z at or below startY, or null.
+function findStandY(x, startY, z) {
+  for (let y = startY; y >= startY - 10; y--) {
+    const below = blockAt(x, y - 1, z);
+    if (below < 0) return null;
+    if (isSolidState(below) && !isSolidState(blockAt(x, y, z)) && !isSolidState(blockAt(x, y + 1, z))) return y;
+  }
+  return null;
+}
+
+function markClick(x, y) {
+  const el = document.createElement('div');
+  el.className = 'click-marker';
+  el.style.left = `${x}px`;
+  el.style.top = `${y}px`;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 700);
+}
+
+function topDownClick(event) {
+  const rect = canvas.getBoundingClientRect();
+  const mx = event.clientX - rect.left, my = event.clientY - rect.top;
+  markClick(event.clientX, event.clientY);
+  const ray = topDownRay(mx, my);
+
+  const entity = pickEntity(mx, my);
+  if (entity) {
+    net.send({ t: 'order', kind: 'attack', id: entity.id });
+    return;
+  }
+
+  const hit = castRay(ray.origin, ray.dir, 120);
+  if (hit && INTERACTABLE.test(stateName(hit.state))) {
+    net.send({ t: 'order', kind: 'use', x: hit.x, y: hit.y, z: hit.z });
+    return;
+  }
+
+  // Walk to the column under the click: the block that was hit, or the
+  // ground plane at the player's feet.
+  let cx, cz, startY;
+  if (hit) {
+    cx = hit.x; cz = hit.z; startY = hit.y + 1;
+  } else {
+    const groundY = player.pos.y;
+    if (ray.dir[1] > -1e-4) return;
+    const t = (groundY - ray.origin[1]) / ray.dir[1];
+    if (t < 0) return;
+    const px = ray.origin[0] + ray.dir[0] * t, pz = ray.origin[2] + ray.dir[2] * t;
+    cx = Math.floor(px); cz = Math.floor(pz); startY = Math.floor(groundY) + 2;
+  }
+  const feetY = findStandY(cx, startY, cz);
+  if (feetY === null) {
+    showNotice("can't stand there");
+    return;
+  }
+  net.send({ t: 'order', kind: 'move', x: cx, y: feetY, z: cz });
+}
 
 // ------------------------------------------------------------------- raycast
 function raycast(maxDistance = 6) {
-  const origin = [view.eye[0], view.eye[1], view.eye[2]];
-  const dir = forwardVector(view.yaw, view.pitch);
+  return castRay([view.eye[0], view.eye[1], view.eye[2]], forwardVector(view.yaw, view.pitch), maxDistance);
+}
+
+function castRay(origin, dir, maxDistance = 6) {
   let x = Math.floor(origin[0]), y = Math.floor(origin[1]), z = Math.floor(origin[2]);
   const stepX = Math.sign(dir[0]), stepY = Math.sign(dir[1]), stepZ = Math.sign(dir[2]);
   const tDeltaX = stepX ? Math.abs(1 / dir[0]) : Infinity;
@@ -1784,37 +2011,73 @@ const PALETTE = [
   'glowstone', 'water', 'lava', 'tnt', 'crafting_table', 'chest',
 ];
 
-function slotCanvasIcon() {
-  const canvas = document.createElement('canvas');
-  canvas.width = 34; canvas.height = 34;
-  return canvas;
+// ------------------------------------------------------------- item icons
+// items.png holds one 16px icon per item texture (from the game's own
+// textures, built by tools/build_assets.py).  Items without a texture of
+// their own (most block items) fall back to the block atlas, so every stack
+// has a picture.
+let itemAtlas = null;   // { img, tiles } once loaded
+const itemIds = [];     // numeric item id -> item name
+
+function loadItemAtlas() {
+  const image = new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = '/assets/items.png';
+  });
+  const index = fetch('/assets/items.json').then((r) => {
+    if (!r.ok) throw new Error('items.json ' + r.status);
+    return r.json();
+  });
+  Promise.all([image, index])
+    .then(([img, json]) => {
+      json.ids.forEach((name, id) => { itemIds[id] = name; });
+      itemAtlas = { img, tiles: json.tiles };
+      refreshIcons();
+    })
+    .catch(() => { /* no item icons: stacks show no picture */ });
 }
 
-/// Paint the top-face texture of `name` into a canvas (32x32, pixel-crisp).
-function drawSlotIcon(canvas, name) {
+function itemNameOf(id) {
+  return id > 0 ? (itemIds[id] || '') : '';
+}
+
+/// Paint the icon for item `name` into a square canvas, pixel-crisp.
+function drawItemIcon(canvas, name) {
   const ctx = canvas.getContext('2d');
   const size = canvas.width;
   ctx.clearRect(0, 0, size, size);
   if (!name) return;
-  const slot = textureSlotFor(name, 'top');
-  const sx = (slot % SLOTS_PER_ROW) * TEX_SIZE;
-  const sy = Math.floor(slot / SLOTS_PER_ROW) * TEX_SIZE;
   ctx.imageSmoothingEnabled = false;
-  ctx.drawImage(atlasCanvas, sx, sy, TEX_SIZE, TEX_SIZE, 0, 0, size, size);
+  const tile = itemAtlas ? itemAtlas.tiles[name] : undefined;
+  if (tile !== undefined) {
+    const sx = (tile % SLOTS_PER_ROW) * TEX_SIZE;
+    const sy = Math.floor(tile / SLOTS_PER_ROW) * TEX_SIZE;
+    ctx.drawImage(itemAtlas.img, sx, sy, TEX_SIZE, TEX_SIZE, 0, 0, size, size);
+    return;
+  }
+  if (officialAtlas && officialAtlas.blocks[name]) {
+    const slot = textureSlotFor(name, 'top');
+    const sx = (slot % SLOTS_PER_ROW) * TEX_SIZE;
+    const sy = Math.floor(slot / SLOTS_PER_ROW) * TEX_SIZE;
+    ctx.drawImage(atlasCanvas, sx, sy, TEX_SIZE, TEX_SIZE, 0, 0, size, size);
+  }
 }
 
-function drawPaleGenericIcon(canvas) {
-  const ctx = canvas.getContext('2d');
-  const size = canvas.width;
-  ctx.clearRect(0, 0, size, size);
-  const g = ctx.createLinearGradient(0, 0, 0, size);
-  g.addColorStop(0, '#8a93a3');
-  g.addColorStop(1, '#4c5361');
-  ctx.fillStyle = g;
-  ctx.fillRect(2, 2, size - 4, size - 4);
-  ctx.fillStyle = '#d4dae4';
-  ctx.fillRect(4, 4, size - 8, 2);
+/// Repaint everything that shows icons (called when an atlas finishes loading).
+function refreshIcons() {
+  updateHotbar();
+  for (const icon of paletteEl.querySelectorAll('canvas')) {
+    drawItemIcon(icon, icon.dataset.name);
+  }
 }
+
+// ----------------------------------------------------------------- hotbar
+// Layout follows the game's own hotbar sprite (widgets.png, 182x22, drawn at
+// 2x): slots sit 40px apart, the selection frame is the 24x22 sprite at (0,22).
+const HOTBAR_STEP = 40;
+const HOTBAR_INSET = 6;
 
 function buildPalette() {
   paletteEl.innerHTML = '';
@@ -1824,7 +2087,8 @@ function buildPalette() {
     button.title = name;
     button.dataset.name = name;
     const icon = document.createElement('canvas');
-    icon.width = 22; icon.height = 22;
+    icon.width = 32; icon.height = 32;
+    icon.dataset.name = name;
     button.appendChild(icon);
     button.addEventListener('click', () => {
       slotNames[heldSlot] = name;
@@ -1833,17 +2097,19 @@ function buildPalette() {
       updateHotbar();
     });
     paletteEl.appendChild(button);
-    drawSlotIcon(icon, name);
+    drawItemIcon(icon, name);
   }
 }
 
 function buildHotbar() {
-  hotbarEl.innerHTML = '';
+  hotbarEl.innerHTML = '<div class="selector"></div>';
   for (let i = 0; i < 9; i++) {
     const slot = document.createElement('div');
-    slot.className = 'slot' + (i === heldSlot ? ' active' : '');
+    slot.className = 'slot';
     slot.dataset.slot = i;
-    const icon = slotCanvasIcon();
+    slot.style.left = (HOTBAR_INSET + i * HOTBAR_STEP) + 'px';
+    const icon = document.createElement('canvas');
+    icon.width = 32; icon.height = 32;
     icon.className = 'icon';
     const count = document.createElement('span');
     count.className = 'count';
@@ -1855,22 +2121,17 @@ function buildHotbar() {
 }
 
 function updateHotbar() {
+  const selector = hotbarEl.querySelector('.selector');
+  if (selector) selector.style.transform = `translateX(${heldSlot * HOTBAR_STEP - 4}px)`;
   for (let i = 0; i < 9; i++) {
-    const el = hotbarEl.children[i];
+    const el = hotbarEl.children[i + 1];
     if (!el) continue;
-    el.classList.toggle('active', i === heldSlot);
     const icon = el.querySelector('.icon');
     const count = el.querySelector('.count');
     const stack = player.hotbar[i];
-    const name = slotNames[i] || (stack && stack.id > 0 ? stateName(stack.id) : null);
-    if (name) {
-      drawSlotIcon(icon, name);
-      count.textContent = stack && stack.count > 0 ? stack.count : '';
-    } else {
-      const ctx = icon.getContext('2d');
-      ctx.clearRect(0, 0, icon.width, icon.height);
-      count.textContent = '';
-    }
+    const name = slotNames[i] || itemNameOf(stack ? stack.id : 0);
+    drawItemIcon(icon, name);
+    count.textContent = name && stack && stack.count > 1 ? stack.count : '';
   }
 }
 
@@ -1885,19 +2146,17 @@ const heartsEl = document.getElementById('hearts');
 const hungerEl = document.getElementById('hunger');
 const xpLevelEl = document.getElementById('xp-level');
 
-const HEART_SVG_BASE = `<svg viewBox="0 0 16 15" class="base" aria-hidden="true"><path d="M8 14C2.6 10.1 1.2 7 1.2 4C1.2 2 2.7 0.6 4.6 0.6 6.1 0.6 7.5 1.6 8 2.8 8.5 1.6 9.9 0.6 11.4 0.6 13.3 0.6 14.8 2 14.8 4 14.8 7 13.4 10.1 8 14Z"/></svg>`;
-const HEART_SVG_FILL = `<svg viewBox="0 0 16 15" class="fill" aria-hidden="true"><path d="M8 14C2.6 10.1 1.2 7 1.2 4C1.2 2 2.7 0.6 4.6 0.6 6.1 0.6 7.5 1.6 8 2.8 8.5 1.6 9.9 0.6 11.4 0.6 13.3 0.6 14.8 2 14.8 4 14.8 7 13.4 10.1 8 14Z"/></svg>`;
-const ICON_FOOD_BASE = `<svg viewBox="0 0 16 16" class="base" aria-hidden="true"><ellipse cx="6" cy="6.5" rx="5.5" ry="4.6"/><rect x="10" y="10" width="5.4" height="2.6" rx="1.3" transform="rotate(45 12.7 11.3)"/></svg>`;
-const ICON_FOOD_FILL = `<svg viewBox="0 0 16 16" class="fill" aria-hidden="true"><ellipse cx="6" cy="6.5" rx="5.5" ry="4.6"/><rect x="10" y="10" width="5.4" height="2.6" rx="1.3" transform="rotate(45 12.7 11.3)"/></svg>`;
+// ----------------------------------------------------------------- stats UI
+// Hearts and hunger are cut from the game's icons.png: 9x9 sprites drawn at 2x.
+// Column x=16 is the empty container, 52 full, 61 half; the hunger row is y=27.
+const HEART_ROW_Y = 0;
+const FOOD_ROW_Y = 27;
+const SPRITE_X = { empty: 16, half: 61, full: 52 };
 
-function heartHtml(level) {
-  const fill = level >= 2 ? 'full' : level === 1 ? 'half' : 'empty';
-  return `<span class="heart ${fill}">${HEART_SVG_BASE}${HEART_SVG_FILL}</span>`;
-}
-
-function hungerHtml(level) {
-  const fill = level >= 2 ? 'full' : level === 1 ? 'half' : 'empty';
-  return `<span class="food ${fill}">${ICON_FOOD_BASE}${ICON_FOOD_FILL}</span>`;
+function statHtml(row, level) {
+  const kind = level >= 2 ? 'full' : level === 1 ? 'half' : 'empty';
+  const x = SPRITE_X[kind];
+  return `<span class="stat ${kind}" style="background-position:${-x * 2}px ${-row * 2}px"></span>`;
 }
 
 function updateStats() {
@@ -1907,7 +2166,7 @@ function updateStats() {
     const hearts = [];
     for (let i = 0; i < 10; i++) {
       const level = health >= 2 * (i + 1) ? 2 : health >= 2 * i + 1 ? 1 : 0;
-      hearts.push(heartHtml(level));
+      hearts.push(statHtml(HEART_ROW_Y, level));
     }
     heartsEl.innerHTML = hearts.join('');
   }
@@ -1915,7 +2174,7 @@ function updateStats() {
     const foods = [];
     for (let i = 0; i < 10; i++) {
       const level = food >= 2 * (i + 1) ? 2 : food >= 2 * i + 1 ? 1 : 0;
-      foods.push(hungerHtml(level));
+      foods.push(statHtml(FOOD_ROW_Y, level));
     }
     hungerEl.innerHTML = foods.join('');
   }
@@ -2046,9 +2305,15 @@ function frame(now) {
   }
   const eyeHeight = player.pos.y - player.eye.y > 0 ? player.pos.y - player.eye.y : 1.62;
   view.eye = [view.smoothPlayer.x, view.smoothPlayer.y + eyeHeight, view.smoothPlayer.z];
+  if (topDown.on) {
+    const sp = view.smoothPlayer;
+    const el = (topDown.elevation * Math.PI) / 180;
+    view.target = [sp.x, sp.y + 1, sp.z];
+    view.eye = [sp.x, sp.y + 1 + topDown.distance * Math.sin(el), sp.z + topDown.distance * Math.cos(el)];
+  }
 
   // --- what is under the crosshair (dig, place and the outline all use this)
-  targetBlock = raycast(6);
+  targetBlock = topDown.on ? null : raycast(6);
 
   // --- continuous mining / placing while the button is held
   if (mining && now - placeTimer > 220) {
@@ -2127,9 +2392,11 @@ function draw() {
   const eye = view.eye;
   const forward = forwardVector(view.yaw, view.pitch);
   const eyeArr = [eye[0], eye[1], eye[2]];
-  const viewMatrix = lookAt(eyeArr, [
-    eye[0] + forward[0], eye[1] + forward[1], eye[2] + forward[2],
-  ], [0, 1, 0]);
+  const viewMatrix = topDown.on
+    ? lookAt(eyeArr, view.target, [0, 1, 0])
+    : lookAt(eyeArr, [
+      eye[0] + forward[0], eye[1] + forward[1], eye[2] + forward[2],
+    ], [0, 1, 0]);
   const projMatrix = perspective((view.fov * Math.PI) / 180, width / height, 0.08, 400);
   const viewProj = multiply(projMatrix, viewMatrix);
 
@@ -2423,6 +2690,8 @@ function drawEntities(program, viewProj, eye, dn) {
 buildPalette();
 buildHotbar();
 updateHotbar();
+loadOfficialAtlas();
+loadItemAtlas();
 connect();
 requestAnimationFrame(frame);
 window.addEventListener('beforeunload', () => {

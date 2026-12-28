@@ -255,6 +255,11 @@ impl World {
         self.chunks.insert((chunk.x, chunk.z), chunk);
     }
 
+    /// True if the chunk containing block column (x, z) has been received.
+    pub fn has_chunk_at(&self, x: i32, z: i32) -> bool {
+        self.chunks.contains_key(&(x >> 4, z >> 4))
+    }
+
     pub fn unload_chunk(&mut self, x: i32, z: i32) {
         self.chunks.remove(&(x, z));
     }

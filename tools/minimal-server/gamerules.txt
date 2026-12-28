@@ -1,0 +1,14 @@
+gamerule doMobSpawning false
+gamerule doPatrolSpawning false
+gamerule doTraderSpawning false
+gamerule doInsomnia false
+gamerule doDaylightCycle false
+gamerule doWeatherCycle false
+gamerule doFireTick false
+gamerule mobGriefing false
+gamerule doEntityDrops false
+gamerule doTileDrops false
+gamerule announceAdvancements false
+time set 6000
+weather clear
+save-all flush

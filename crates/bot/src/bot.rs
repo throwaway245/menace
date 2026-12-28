@@ -29,7 +29,8 @@ use menace_protocol::serverbound as sb;
 use menace_protocol::ProtocolVersion;
 use menace_world::{Registries, World};
 
-use crate::events::{BlockChange, Command, Event, Face, Hand};
+use crate::events::{BlockChange, Command, Event, Face, Hand, Task};
+use crate::path::{self, Cell};
 use crate::physics;
 use crate::state::{
     ChatEntry, Entity, Input, ItemStack, PlayerInfo, PlayerState, Snapshot, Uuid, Vec3,
@@ -346,6 +347,16 @@ impl Bot {
         let thread_config = config.clone();
         conn.set_read_timeout(Some(READ_SLICE))?;
 
+        // Send Client Information. The server uses the requested view distance
+        // to decide which entities this client is told about; without this
+        // packet only entities right next to the player were ever tracked.
+        let info = sb::ClientInformation {
+            view_distance: config.view_distance,
+            ..Default::default()
+        };
+        let (info_id, info_payload) = sb::client_information(&info);
+        conn.write_packet(info_id, &info_payload)?;
+
         let handle = std::thread::Builder::new()
             .name("menace-bot".into())
             .spawn(move || {
@@ -442,6 +453,16 @@ impl Bot {
             z,
             tolerance: 0.6,
         });
+    }
+
+    /// Start a click order: walk to a block, attack an entity, or use a block.
+    pub fn order(&self, task: Task) {
+        self.send(Command::Order(task));
+    }
+
+    /// Drop the current click order.
+    pub fn cancel_order(&self) {
+        self.send(Command::CancelOrder);
     }
 
     pub fn look(&self, yaw: f32, pitch: f32) {
@@ -547,6 +568,17 @@ struct LoopState {
     ticks_since_send: u32,
     /// an in-progress block break: (position, started, duration)
     digging: Option<((i32, i32, i32), Instant, Duration)>,
+    /// the active click order, if any
+    task: Option<Task>,
+    /// waypoints of the current path, nearest first
+    path: VecDeque<Cell>,
+    /// ticks until the path is recomputed (0 = never, only when empty)
+    repath_in: u32,
+    /// ticks until the next swing is allowed while attacking
+    attack_cd: u32,
+    /// where we were when the stuck counter last reset
+    stuck_anchor: Vec3,
+    stuck_ticks: u32,
 }
 
 fn run_loop(
@@ -566,6 +598,12 @@ fn run_loop(
         last_move_sent: None,
         ticks_since_send: 0,
         digging: None,
+        task: None,
+        path: VecDeque::new(),
+        repath_in: 0,
+        attack_cd: 0,
+        stuck_anchor: Vec3::default(),
+        stuck_ticks: 0,
     };
     let mut last_tick = Instant::now();
     let mut running = true;
@@ -728,7 +766,9 @@ fn tick_once(
 
     // resolve a pending Goto into movement input
     let mut input = st.input;
-    if let Some((tx, tz, tolerance)) = st.goto {
+    if st.task.is_some() {
+        input = drive_task(shared, conn, st);
+    } else if let Some((tx, tz, tolerance)) = st.goto {
         trace(13);
         let pos = shared.state.read().unwrap().position;
         let target = Vec3::new(tx, pos.y, tz);
@@ -817,6 +857,7 @@ fn handle_command(
         Command::SetInput(input) => {
             st.input = input;
             st.goto = None;
+            clear_order(shared, st);
             let entity_id = shared.state.read().unwrap().entity_id;
             if input.sneak != st.sneak {
                 st.sneak = input.sneak;
@@ -833,6 +874,36 @@ fn handle_command(
         }
         Command::Goto { x, z, tolerance } => {
             st.goto = Some((x, z, tolerance));
+        }
+        Command::Order(task) => {
+            st.goto = None;
+            st.input = Input::default();
+            st.task = Some(task);
+            st.path.clear();
+            st.repath_in = 0;
+            st.attack_cd = 0;
+            st.stuck_ticks = 0;
+            st.stuck_anchor = shared.state.read().unwrap().position;
+            let (kind, detail) = match task {
+                Task::MoveTo { x, y, z } => ("move", format!("{x} {y} {z}")),
+                Task::Attack { entity_id } => {
+                    let kind = shared
+                        .entities
+                        .read()
+                        .unwrap()
+                        .get(&entity_id)
+                        .map(|e| e.kind_name.clone())
+                        .unwrap_or_else(|| "entity".into());
+                    ("attack", kind)
+                }
+                Task::Use { x, y, z } => ("use", format!("{x} {y} {z}")),
+            };
+            let mut s = shared.state.write().unwrap();
+            s.task = kind.into();
+            s.task_detail = detail;
+        }
+        Command::CancelOrder => {
+            clear_order(shared, st);
         }
         Command::CancelGoto => {
             st.goto = None;
@@ -971,6 +1042,189 @@ fn handle_command(
     true
 }
 
+/// Reach for hitting an entity, measured on the horizontal plane.
+const REACH_ENTITY: f64 = 2.6;
+/// Reach for right-clicking a block (survival default is 4.5).
+const REACH_BLOCK: f64 = 4.5;
+/// 1.6 attacks per second for most weapons, at 20 ticks per second.
+const ATTACK_COOLDOWN_TICKS: u32 = 12;
+/// Ticks without making 0.3 blocks of progress before we give up.
+const STUCK_TICKS: u32 = 60;
+
+fn set_notice(shared: &BotShared, text: impl Into<String>) {
+    let mut s = shared.state.write().unwrap();
+    s.notice = text.into();
+    s.notice_seq += 1;
+}
+
+fn clear_order(shared: &BotShared, st: &mut LoopState) {
+    st.task = None;
+    st.path.clear();
+    let mut s = shared.state.write().unwrap();
+    s.task.clear();
+    s.task_detail.clear();
+}
+
+fn finish_order(shared: &BotShared, st: &mut LoopState, notice: &str) -> Input {
+    clear_order(shared, st);
+    set_notice(shared, notice);
+    Input::default()
+}
+
+/// Turn the active click order into movement input for this tick, and
+/// perform the action (swing, right-click) once the bot is within reach.
+fn drive_task(shared: &Arc<BotShared>, conn: &mut Connection, st: &mut LoopState) -> Input {
+    let Some(task) = st.task else {
+        return Input::default();
+    };
+    let (pos, on_ground) = {
+        let s = shared.state.read().unwrap();
+        (s.position, s.on_ground)
+    };
+    let eye = Vec3::new(pos.x, pos.y + 1.62, pos.z);
+    let feet = pos.block();
+    st.attack_cd = st.attack_cd.saturating_sub(1);
+
+    // Where we are heading, how to recognise a good stopping cell, and how
+    // often to recompute the route (moving entities need it, fixed blocks don't).
+    let target: (f64, f64, f64);
+    let goal: Box<dyn Fn(Cell) -> bool>;
+    let repath_every: u32;
+    match task {
+        Task::MoveTo { x, y, z } => {
+            let on_cell = pos.horizontal_distance_to(Vec3::new(x as f64 + 0.5, pos.y, z as f64 + 0.5)) < 0.3
+                && (pos.y - y as f64).abs() < 0.6;
+            if on_cell {
+                return finish_order(shared, st, "arrived");
+            }
+            target = (x as f64 + 0.5, y as f64, z as f64 + 0.5);
+            goal = Box::new(move |c| c == (x, y, z));
+            repath_every = 0;
+        }
+        Task::Attack { entity_id } => {
+            let entity = shared.entities.read().unwrap().get(&entity_id).map(|e| e.position);
+            let Some(ep) = entity else {
+                return finish_order(shared, st, "target is gone");
+            };
+            let in_reach = pos.horizontal_distance_to(ep) <= REACH_ENTITY && (pos.y - ep.y).abs() < 1.5;
+            if in_reach {
+                // stop walking and face the target, then swing when ready
+                let centre = Vec3::new(ep.x, ep.y + 0.9, ep.z);
+                let yaw = physics::yaw_to(eye, centre);
+                let pitch = physics::pitch_to(eye, centre);
+                st.stuck_anchor = pos;
+                st.stuck_ticks = 0;
+                if st.attack_cd == 0 {
+                    let (id, payload) = sb::interact(entity_id, 1, None);
+                    let _ = conn.write_packet(id, &payload);
+                    let (id, payload) = sb::swing_arm(0);
+                    let _ = conn.write_packet(id, &payload);
+                    st.attack_cd = ATTACK_COOLDOWN_TICKS;
+                }
+                return Input {
+                    yaw: Some(yaw),
+                    pitch: Some(pitch),
+                    ..Input::default()
+                };
+            }
+            target = (ep.x, ep.y, ep.z);
+            goal = Box::new(move |c| {
+                let dx = c.0 as f64 + 0.5 - ep.x;
+                let dz = c.2 as f64 + 0.5 - ep.z;
+                (dx * dx + dz * dz).sqrt() <= REACH_ENTITY - 0.4 && (c.1 as f64 - ep.y).abs() < 1.5
+            });
+            repath_every = 10;
+        }
+        Task::Use { x, y, z } => {
+            let block = Vec3::new(x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5);
+            if eye.distance_to(block) <= REACH_BLOCK {
+                // right-click the face that points at us
+                let dx = pos.x - block.x;
+                let dz = pos.z - block.z;
+                let face: i32 = if eye.y > block.y + 0.5 {
+                    1 // top
+                } else if dx.abs() > dz.abs() {
+                    if dx > 0.0 { 5 } else { 4 } // east / west
+                } else if dz > 0.0 {
+                    3 // south
+                } else {
+                    2 // north
+                };
+                st.sequence += 1;
+                let (id, payload) = sb::use_item_on(0, x, y, z, face, (0.5, 0.5, 0.5), false, st.sequence);
+                let _ = conn.write_packet(id, &payload);
+                let (id, payload) = sb::swing_arm(0);
+                let _ = conn.write_packet(id, &payload);
+                return finish_order(shared, st, "used block");
+            }
+            target = (block.x, block.y, block.z);
+            goal = Box::new(move |c| {
+                Vec3::new(c.0 as f64 + 0.5, c.1 as f64 + 1.62, c.2 as f64 + 0.5).distance_to(block) <= REACH_BLOCK - 0.5
+            });
+            repath_every = 10;
+        }
+    }
+
+    // (re)compute the route when we have none, or it is time to refresh it
+    st.repath_in = st.repath_in.saturating_sub(1);
+    if st.path.is_empty() || (repath_every > 0 && st.repath_in == 0) {
+        let found = {
+            let world = shared.world.read().unwrap();
+            path::find_path(&world, feet, target, &*goal, 6000)
+        };
+        match found {
+            Some(cells) => {
+                st.path = cells.into();
+                st.repath_in = if repath_every > 0 { repath_every } else { u32::MAX };
+            }
+            None => {
+                if st.path.is_empty() {
+                    return finish_order(shared, st, "no path there");
+                }
+            }
+        }
+    }
+
+    // stuck detection: no real progress for a while means give up
+    if pos.distance_to(st.stuck_anchor) > 0.3 {
+        st.stuck_anchor = pos;
+        st.stuck_ticks = 0;
+    } else {
+        st.stuck_ticks += 1;
+        if st.stuck_ticks == 20 {
+            // try a fresh route once before giving up
+            st.path.clear();
+        }
+        if st.stuck_ticks >= STUCK_TICKS {
+            return finish_order(shared, st, "stuck, order cancelled");
+        }
+    }
+
+    // drop waypoints we are already standing on
+    while let Some(&(nx, _, nz)) = st.path.front() {
+        let here = Vec3::new(nx as f64 + 0.5, pos.y, nz as f64 + 0.5);
+        if pos.horizontal_distance_to(here) < 0.25 {
+            st.path.pop_front();
+        } else {
+            break;
+        }
+    }
+
+    match st.path.front() {
+        Some(&(nx, ny, nz)) => {
+            let next = Vec3::new(nx as f64 + 0.5, pos.y, nz as f64 + 0.5);
+            Input {
+                forward: 1.0,
+                yaw: Some(physics::yaw_to(pos, next)),
+                // climbing a block: jump as soon as we are on the ground
+                jump: ny > feet.1 && on_ground,
+                ..Input::default()
+            }
+        }
+        None => Input::default(),
+    }
+}
+
 /// Build the `Slot` payload for a creative mode inventory write:
 /// `present bool, item id VarInt, count i8, nbt (TAG_End)`.
 fn build_creative_slot(item: &str, count: i8) -> Option<Vec<u8>> {
@@ -1101,6 +1355,20 @@ fn handle_packet(
         Packet::SetHeldItem(slot) => {
             shared.state.write().unwrap().held_slot = slot;
         }
+        Packet::OpenScreen { title, .. } => {
+            // container titles are translation keys such as "container.chest"
+            let title = title.trim_start_matches("container.").replace('_', " ");
+            set_notice(shared, format!("opened {title}"));
+        }
+        Packet::WindowItems { window_id, slots } => {
+            // window 0 is the player's inventory: hotbar is slots 36..=44
+            if window_id == 0 {
+                let mut state = shared.state.write().unwrap();
+                for (i, &(item_id, count)) in slots.iter().skip(36).take(9).enumerate() {
+                    state.hotbar[i] = ItemStack { item_id, count };
+                }
+            }
+        }
         Packet::SetContainerSlot {
             slot,
             item_id,
@@ -1193,6 +1461,7 @@ fn handle_packet(
             }
         }
         Packet::SpawnEntity(spawn) => {
+            trace_ids("spawn", &[spawn.entity_id]);
             let mut entity = Entity::new(spawn.entity_id);
             entity.uuid = Some(spawn.uuid);
             entity.kind = spawn.kind;
@@ -1273,6 +1542,7 @@ fn handle_packet(
             }
         }
         Packet::RemoveEntities(ids) => {
+            trace_ids("remove", &ids);
             let mut entities = shared.entities.write().unwrap();
             for id in ids {
                 entities.remove(&id);
@@ -1308,7 +1578,6 @@ fn handle_packet(
         | Packet::BundleDelimiter
         | Packet::Acknowledgement(_)
         | Packet::ServerData { .. }
-        | Packet::OpenScreen { .. }
         | Packet::CloseContainer(_)
         | Packet::KeepAlive(_)
         | Packet::Disconnect { .. }
@@ -1320,6 +1589,12 @@ fn handle_packet(
         | Packet::Unknown { .. } => {}
     }
     Ok(())
+}
+
+fn trace_ids(what: &str, ids: &[i32]) {
+    if std::env::var_os("MENACE_TRACE").is_some() {
+        eprintln!("[entity] {what} {ids:?}");
+    }
 }
 
 fn trace_packet(state: &str, id: i32, len: usize) {

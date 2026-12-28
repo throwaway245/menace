@@ -3,6 +3,50 @@
 All notable changes to Menace are documented here.  The project follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Mobs were never sent to the client on the test server.** Paper skips
+  SpawnEntity for mobs while `spawn-monsters`/`spawn-animals` are false. Those
+  are now on, and natural spawning is stopped with `spawn-limits: 0` and
+  `doMobSpawning false` (see `docs/minimal-server.md`).
+- **Teleport into unloaded terrain made the player fall through the world**
+  (position reached y=-210 and the server kicked it for moving too fast).
+  Physics now holds still until the chunk under the player has arrived
+  (`World::has_chunk_at`, `physics::tick`).
+- Hotbar selector sized to the vanilla 48x48 sprite.
+
+### Added
+
+- `docs/controls.md`: full control reference (top-down and first-person).
+- `docs/minimal-server.md` and `tools/minimal-server/`: reproducible setup for the
+  flat, no-spawn Paper test server.
+- Unit test `physics::tests::holds_still_without_loaded_chunk`.
+- `tools/e2e/`: order, top-down, and packet-capture checks.
+
+- **Top-down click control.**  Press `V` in the browser client to switch to a
+  fixed-angle view above the player (mouse wheel zooms).  Left click:
+  - on the ground or a wall: walk there (`Task::MoveTo`, A* over the bot's world:
+    walks, one-block step-ups and drops of up to three blocks);
+  - on a live mob or player: walk within reach and attack repeatedly (`Task::Attack`);
+  - on a chest, barrel, furnace, lever, door, etc.: walk within reach and right-click
+    it, which opens the container (`Task::Use`).
+  Keyboard movement still works in this view and cancels the current order.
+  Orders report progress through `state.player.task`, `task_detail`, `notice`.
+- `bot.order(Task)` / `bot.cancel_order()` in `menace-bot`, and the gateway
+  messages `{"t":"order","kind":"move"|"attack"|"use",...}` and `{"t":"cancel_order"}`.
+
+### Fixed
+
+- **`yaw_to` pointed the wrong way for targets with negative x.**  The forward
+  vector is `(-sin yaw, cos yaw)`, but `yaw_to` used `atan2(dx, dz)`, so any
+  `goto`/`look_at` towards -x walked the opposite way.
+- **Update Section Blocks was decoded with the wrong layout.**  Vanilla sends one
+  VarLong per change, `(state id << 12) | (x << 8 | z << 4 | y)`; the decoder read a
+  separate state VarInt and swapped the axes, so multi-block edits (`/fill`,
+  explosions, …) landed in the wrong places in the bot's world.
+
 ## [0.2.0] — 2026-12-27
 
 ### Fixed

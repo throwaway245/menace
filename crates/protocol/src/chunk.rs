@@ -269,11 +269,14 @@ pub fn decode_section_blocks(r: &mut Reader) -> Result<(i64, Vec<(i32, i32, i32,
     let base_z = (((section << 22) >> 42) as i32) << 4;
     let mut out = Vec::with_capacity(n as usize);
     for _ in 0..n {
-        let packed = r.varlong()?;
-        let state = r.varint()? as u16;
-        let bx = (packed & 0xF) as i32;
-        let by = ((packed >> 4) & 0xF) as i32;
-        let bz = ((packed >> 8) & 0xF) as i32;
+        // vanilla: one VarLong per change, `(block state id << 12) | position`,
+        // where the 12-bit position is `(x << 8) | (z << 4) | y`, section-relative.
+        let entry = r.varlong()?;
+        let state = (entry >> 12) as u16;
+        let pos = (entry & 0xFFF) as i32;
+        let bx = (pos >> 8) & 0xF;
+        let bz = (pos >> 4) & 0xF;
+        let by = pos & 0xF;
         out.push((base_x + bx, base_y + by, base_z + bz, state));
     }
     Ok((section, out))
@@ -323,4 +326,23 @@ mod tests {
 pub fn debug_skip_nbt(buf: &[u8]) -> Result<(menace_nbt::Tag, usize)> {
     let r = Reader::new(buf);
     decode_nbt_any(&r)
+}
+
+#[cfg(test)]
+mod section_tests {
+    use super::*;
+    use crate::buf::Writer;
+
+    #[test]
+    fn section_block_updates_use_vanilla_layout() {
+        // section (4, 3, -2); one change at section-relative (5, 7, 9) to state 42
+        let section: i64 = ((4i64 & 0x3F_FFFF) << 42) | (3i64 & 0xF_FFFF) | ((-2i64 & 0x3F_FFFF) << 20);
+        let mut w = Writer::new();
+        w.i64(section).varint(1).varlong((42i64 << 12) | ((5 << 8) | (9 << 4) | 7));
+        let bytes = w.into_inner();
+        let mut r = Reader::new(&bytes);
+        let (sec, updates) = decode_section_blocks(&mut r).unwrap();
+        assert_eq!(sec, section);
+        assert_eq!(updates, vec![(69, 55, -23, 42)]);
+    }
 }
