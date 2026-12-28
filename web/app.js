@@ -945,7 +945,7 @@ function meshChunk(cx, cz) {
             else if (face.axis === 1 && ly > 0 && ly < 15) neighbour = data[i + (face.n[1] << 8)];
             else if (face.axis === 2 && lz > 0 && lz < 15) neighbour = data[i + (face.n[2] << 4)];
             else neighbour = blockAt(x + face.n[0], y + face.n[1], z + face.n[2]);
-            if (opaqueOf[neighbour] === 1 || (neighbour === state && !isCutout)) continue;
+            if (neighbour === -1 || opaqueOf[neighbour] === 1 || (neighbour === state && !isCutout)) continue;
           }
           const shade = face.shade * jitter;
           const slot = fi === 0 ? topTex[state] : fi === 1 ? botTex[state] : sideTex[state];
@@ -976,7 +976,7 @@ uniform vec3 uEye;
 out vec3 vNormal;
 out float vDist;
 out vec2 vUv;
-out float vTex;
+flat out float vTex;
 out float vShade;
 out vec3 vWorld;
 void main() {
@@ -999,12 +999,12 @@ uniform vec3 uLight;
 in vec3 vNormal;
 in float vDist;
 in vec2 vUv;
-in float vTex;
+flat in float vTex;
 in float vShade;
 in vec3 vWorld;
 out vec4 outColor;
 void main() {
-  float slot = floor(vTex);
+  float slot = floor(vTex + 0.5);
   vec2 tile = vec2(slot - floor(slot / 32.0) * 32.0, floor(slot / 32.0)) * 16.0;
   vec2 uv = (tile + vec2(vUv.x * 15.0 + 0.5, (1.0 - vUv.y) * 15.0 + 0.5)) / 512.0;
   vec4 tex = texture(uAtlas, uv);
@@ -1027,12 +1027,12 @@ uniform vec3 uLight;
 in vec3 vNormal;
 in float vDist;
 in vec2 vUv;
-in float vTex;
+flat in float vTex;
 in float vShade;
 in vec3 vWorld;
 out vec4 outColor;
 void main() {
-  float slot = floor(vTex);
+  float slot = floor(vTex + 0.5);
   vec2 tile = vec2(slot - floor(slot / 32.0) * 32.0, floor(slot / 32.0)) * 16.0;
   vec2 uv = (tile + vec2(vUv.x * 15.0 + 0.5, (1.0 - vUv.y) * 15.0 + 0.5)) / 512.0;
   vec4 tex = texture(uAtlas, uv);
@@ -1055,14 +1055,14 @@ uniform float uTime;
 in vec3 vNormal;
 in float vDist;
 in vec2 vUv;
-in float vTex;
+flat in float vTex;
 in float vShade;
 in vec3 vWorld;
 out vec4 outColor;
 void main() {
   // Sample cleanly inside the 16x16 atlas tile with no wrapping across tile
   // edges, and add a gentle blue tint shimmer so water never flickers.
-  float slot = floor(vTex);
+  float slot = floor(vTex + 0.5);
   vec2 tile = vec2(slot - floor(slot / 32.0) * 32.0, floor(slot / 32.0)) * 16.0;
   vec2 uv = (tile + vec2(vUv.x * 14.0 + 1.0, (1.0 - vUv.y) * 14.0 + 1.0)) / 512.0;
   vec4 tex = texture(uAtlas, uv);
@@ -2658,21 +2658,119 @@ function entitySkinFor(entity) {
 }
 
 const PLAYER_BOXES = [
-  { x0: -0.27, y0: 0.58, z0: -0.13, x1: 0.27, y1: 1.28, z1: 0.13, tex: 'torso' },
-  { x0: -0.405, y0: 0.62, z0: -0.11, x1: -0.27, y1: 1.24, z1: 0.11, tex: 'torso' },
-  { x0: 0.27, y0: 0.62, z0: -0.11, x1: 0.405, y1: 1.24, z1: 0.11, tex: 'torso' },
-  { x0: -0.20, y0: 1.28, z0: -0.20, x1: 0.20, y1: 1.68, z1: 0.20, tex: 'head' },
-  { x0: -0.23, y0: 0.0,  z0: -0.11, x1: -0.03, y1: 0.58, z1: 0.11, tex: 'legs' },
-  { x0: 0.03,  y0: 0.0,  z0: -0.11, x1: 0.23,  y1: 0.58, z1: 0.11, tex: 'legs' },
+  { x0: -0.25, y0: 0.72, z0: -0.125, x1: 0.25,  y1: 1.44, z1: 0.125, tex: 'torso', part: 'torso', pivot: [0, 0.72, 0] },
+  { x0: -0.45, y0: 0.72, z0: -0.125, x1: -0.25, y1: 1.44, z1: 0.125, tex: 'torso', part: 'armL',  pivot: [-0.35, 1.38, 0] },
+  { x0: 0.25,  y0: 0.72, z0: -0.125, x1: 0.45,  y1: 1.44, z1: 0.125, tex: 'torso', part: 'armR',  pivot: [0.35, 1.38, 0] },
+  { x0: -0.25, y0: 1.44, z0: -0.25,  x1: 0.25,  y1: 1.94, z1: 0.25,  tex: 'head',  part: 'head',  pivot: [0, 1.44, 0] },
+  { x0: -0.24, y0: 0.0,  z0: -0.125, x1: -0.01, y1: 0.72, z1: 0.125, tex: 'legs',  part: 'legL',  pivot: [-0.125, 0.72, 0] },
+  { x0: 0.01,  y0: 0.0,  z0: -0.125, x1: 0.24,  y1: 0.72, z1: 0.125, tex: 'legs',  part: 'legR',  pivot: [0.125, 0.72, 0] },
 ];
 const MOB_BOXES = [
-  { x0: -0.25, y0: 0.52, z0: -0.20, x1: 0.25, y1: 1.18, z1: 0.20, tex: 'torso' },
-  { x0: -0.38, y0: 0.58, z0: -0.17, x1: -0.25, y1: 1.12, z1: 0.17, tex: 'torso' },
-  { x0: 0.25, y0: 0.58, z0: -0.17, x1: 0.38, y1: 1.12, z1: 0.17, tex: 'torso' },
-  { x0: -0.19, y0: 1.18, z0: -0.19, x1: 0.19, y1: 1.54, z1: 0.19, tex: 'head' },
-  { x0: -0.20, y0: 0.0,  z0: -0.14, x1: -0.04, y1: 0.52, z1: 0.14, tex: 'legs' },
-  { x0: 0.04,  y0: 0.0,  z0: -0.14, x1: 0.20,  y1: 0.52, z1: 0.14, tex: 'legs' },
+  { x0: -0.25, y0: 0.52, z0: -0.20, x1: 0.25,  y1: 1.18, z1: 0.20, tex: 'torso', part: 'torso', pivot: [0, 0.52, 0] },
+  { x0: -0.38, y0: 0.58, z0: -0.17, x1: -0.25, y1: 1.12, z1: 0.17, tex: 'torso', part: 'armL',  pivot: [-0.315, 1.08, 0] },
+  { x0: 0.25,  y0: 0.58, z0: -0.17, x1: 0.38,  y1: 1.12, z1: 0.17, tex: 'torso', part: 'armR',  pivot: [0.315, 1.08, 0] },
+  { x0: -0.19, y0: 1.18, z0: -0.19, x1: 0.19,  y1: 1.54, z1: 0.19, tex: 'head',  part: 'head',  pivot: [0, 1.18, 0] },
+  { x0: -0.20, y0: 0.0,  z0: -0.14, x1: -0.04, y1: 0.52, z1: 0.14, tex: 'legs',  part: 'legL',  pivot: [-0.12, 0.52, 0] },
+  { x0: 0.04,  y0: 0.0,  z0: -0.14, x1: 0.20,  y1: 0.52, z1: 0.14, tex: 'legs',  part: 'legR',  pivot: [0.12, 0.52, 0] },
 ];
+
+const ARMOR_COLORS = {
+  leather:   [160, 101, 64],
+  chainmail: [152, 152, 152],
+  iron:      [212, 212, 212],
+  gold:      [240, 210, 72],
+  diamond:   [74, 218, 224],
+  netherite: [72, 65, 76],
+  turtle:    [70, 168, 72],
+};
+const armorTexCache = new Map();
+function armorTexSlot(mat) {
+  const key = String(mat || 'iron').toLowerCase();
+  if (armorTexCache.has(key)) return armorTexCache.get(key);
+  const rgb = ARMOR_COLORS[key] || ARMOR_COLORS.iron;
+  const data = new Uint8ClampedArray(TEX_SIZE * TEX_SIZE * 4);
+  const rng = makeRng(hashKey('armor_' + key));
+  for (let y = 0; y < TEX_SIZE; y++) for (let x = 0; x < TEX_SIZE; x++) {
+    const o = (y * TEX_SIZE + x) * 4;
+    const border = x === 0 || y === 0 || x === TEX_SIZE - 1 || y === TEX_SIZE - 1;
+    const k = (border ? 0.78 : 0.94) + rng() * 0.12;
+    data[o] = Math.min(255, rgb[0] * k);
+    data[o + 1] = Math.min(255, rgb[1] * k);
+    data[o + 2] = Math.min(255, rgb[2] * k);
+    data[o + 3] = 255;
+  }
+  const slot = textureSlotFromImage('armor_' + key, data);
+  armorTexCache.set(key, slot);
+  return slot;
+}
+
+const entityAnim = new Map();
+function updateEntityAnim(entity, now) {
+  const [x, , z] = entity.pos;
+  let a = entityAnim.get(entity.id);
+  if (!a) {
+    a = { x, z, t: now, phase: 0, speed: 0, swing: 0 };
+    entityAnim.set(entity.id, a);
+    return a;
+  }
+  const dt = Math.min(Math.max((now - a.t) / 1000, 0.001), 0.25);
+  const dist = Math.hypot(x - a.x, z - a.z);
+  const instSpeed = Math.min(dist / dt, 10);
+  a.speed += (instSpeed - a.speed) * Math.min(1, dt * 10);
+  a.phase += a.speed * dt * 2.2;
+  a.x = x; a.z = z; a.t = now;
+  if (entity.swing) a.swing = 1;
+  else a.swing = Math.max(0, a.swing - dt * 4.5);
+  return a;
+}
+
+function emitEntityBox(out, offset, ex, ey, ez, box, slotFor, sy, cy, rx, sneakY, sneakZ) {
+  const [px, py, pz] = box.pivot;
+  const srx = Math.sin(rx), crx = Math.cos(rx);
+  for (let fi = 0; fi < 6; fi++) {
+    const f = FACES[fi];
+    // Rotate normal by limb pitch (around X), then entity yaw (around Y).
+    const ny0 = f.n[1] * crx - f.n[2] * srx;
+    const nz0 = f.n[1] * srx + f.n[2] * crx;
+    const nx = f.n[0] * cy - nz0 * sy;
+    const nz = f.n[0] * sy + nz0 * cy;
+    const ny = ny0;
+    const shade = f.shade;
+    for (let k = 0; k < 6; k++) {
+      const c = f.v[QUAD_ORDER[k]];
+      const lx = c[0] ? box.x1 : box.x0;
+      const ly = c[1] ? box.y1 : box.y0;
+      const lz = c[2] ? box.z1 : box.z0;
+      // Rotate vertex around limb pivot (X axis)
+      const dy = ly - py, dz = lz - pz;
+      const ry = py + dy * crx - dz * srx + sneakY;
+      const rz = pz + dy * srx + dz * crx + sneakZ;
+      // Rotate around entity yaw (Y axis) and translate to world space
+      const wx = ex + lx * cy - rz * sy;
+      const wz = ez + lx * sy + rz * cy;
+      const uv = faceUv(f.axis, c);
+      out[offset++] = wx;
+      out[offset++] = ey + ry;
+      out[offset++] = wz;
+      out[offset++] = uv[0];
+      out[offset++] = uv[1];
+      out[offset++] = slotFor;
+      out[offset++] = nx;
+      out[offset++] = ny;
+      out[offset++] = nz;
+      out[offset++] = shade;
+    }
+  }
+  return offset;
+}
+
+function inflateBox(box, pad) {
+  return {
+    x0: box.x0 - pad, y0: box.y0 - pad, z0: box.z0 - pad,
+    x1: box.x1 + pad, y1: box.y1 + pad, z1: box.z1 + pad,
+    pivot: box.pivot,
+  };
+}
 
 let entityMesh = null;
 
@@ -2703,71 +2801,303 @@ function ensureEntityMesh(floatsNeeded) {
   return entityMesh;
 }
 
+const ENTITY_VERTEX = `#version 300 es
+in vec3 aPos;
+in vec2 aUv;
+in vec3 aNormal;
+in float aShade;
+uniform mat4 uViewProj;
+uniform vec3 uEye;
+out vec2 vUv;
+out vec3 vNormal;
+out float vShade;
+out float vDist;
+void main() {
+  vUv = aUv;
+  vNormal = aNormal;
+  vShade = aShade;
+  vDist = length(aPos - uEye);
+  gl_Position = uViewProj * vec4(aPos, 1.0);
+}`;
+
+const ENTITY_FRAGMENT = `#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+uniform vec3 uFog;
+uniform float uFogNear;
+uniform float uFogFar;
+uniform vec3 uLight;
+in vec2 vUv;
+in vec3 vNormal;
+in float vShade;
+in float vDist;
+out vec4 outColor;
+void main() {
+  vec4 tex = texture(uTex, vUv);
+  if (tex.a < 0.5) discard;
+  float dir = vNormal.y > 0.5 ? 1.0 : (vNormal.y < -0.5 ? 0.58 : (abs(vNormal.z) > 0.5 ? 0.85 : 0.72));
+  float fog = clamp((vDist - uFogNear) / (uFogFar - uFogNear), 0.0, 1.0);
+  vec3 base = tex.rgb * (vShade * mix(0.92, 1.04, dir)) * uLight;
+  outColor = vec4(mix(base, uFog, fog * fog), tex.a);
+}`;
+
+let entityTexProgram = null;
+const entityTexCache = new Map();
+function getEntityTexture(url) {
+  let entry = entityTexCache.get(url);
+  if (entry) return entry;
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  entry = { tex, ready: false, w: 64, h: 64 };
+  entityTexCache.set(url, entry);
+  const img = new Image();
+  img.onload = () => {
+    entry.w = img.naturalWidth || 64;
+    entry.h = img.naturalHeight || 64;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    entry.ready = true;
+  };
+  img.src = url;
+  return entry;
+}
+
+function entityTexUrl(entity) {
+  const k = String(entity.kind || '').replace(/^minecraft:/, '').toLowerCase();
+  if (entity.player) return '/assets/entity/steve.png';
+  const known = [
+    'zombie', 'husk', 'drowned', 'skeleton', 'stray', 'wither_skeleton',
+    'creeper', 'enderman', 'spider', 'pig', 'cow', 'sheep', 'chicken',
+    'villager', 'iron_golem', 'slime', 'wolf',
+  ];
+  if (known.includes(k)) return `/assets/entity/${k}.png`;
+  return null;
+}
+
+function ensureEntityTexProgram() {
+  if (entityTexProgram) return entityTexProgram;
+  const program = gl.createProgram();
+  gl.attachShader(program, compile(gl.VERTEX_SHADER, ENTITY_VERTEX));
+  gl.attachShader(program, compile(gl.FRAGMENT_SHADER, ENTITY_FRAGMENT));
+  gl.bindAttribLocation(program, 0, 'aPos');
+  gl.bindAttribLocation(program, 1, 'aUv');
+  gl.bindAttribLocation(program, 2, 'aNormal');
+  gl.bindAttribLocation(program, 3, 'aShade');
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    throw new Error(gl.getProgramInfoLog(program) || 'entity shader link failed');
+  }
+  entityTexProgram = {
+    program,
+    uViewProj: gl.getUniformLocation(program, 'uViewProj'),
+    uEye: gl.getUniformLocation(program, 'uEye'),
+    uFog: gl.getUniformLocation(program, 'uFog'),
+    uFogNear: gl.getUniformLocation(program, 'uFogNear'),
+    uFogFar: gl.getUniformLocation(program, 'uFogFar'),
+    uLight: gl.getUniformLocation(program, 'uLight'),
+    uTex: gl.getUniformLocation(program, 'uTex'),
+  };
+  return entityTexProgram;
+}
+
+// Vanilla Minecraft box-UV emitter (16 px = 1 block).
+// spec: { x0,y0,z0, dx,dy,dz, u,v, part, pivot:[px,py,pz], mirror? }
+const P = 1 / 16;
+const MC_MODELS = {
+  biped: {
+    texW: 64, texH: 64,
+    parts: [
+      { part: 'head',  x0: -4, y0: 24, z0: -4, dx: 8, dy: 8,  dz: 8, u: 0,  v: 0,  pivot: [0, 24, 0] },
+      { part: 'torso', x0: -4, y0: 12, z0: -2, dx: 8, dy: 12, dz: 4, u: 16, v: 16, pivot: [0, 12, 0] },
+      { part: 'armR',  x0: -8, y0: 12, z0: -2, dx: 4, dy: 12, dz: 4, u: 40, v: 16, pivot: [-5, 22, 0] },
+      { part: 'armL',  x0: 4,  y0: 12, z0: -2, dx: 4, dy: 12, dz: 4, u: 32, v: 48, pivot: [5, 22, 0] },
+      { part: 'legR',  x0: -4, y0: 0,  z0: -2, dx: 4, dy: 12, dz: 4, u: 0,  v: 16, pivot: [-2, 12, 0] },
+      { part: 'legL',  x0: 0,  y0: 0,  z0: -2, dx: 4, dy: 12, dz: 4, u: 16, v: 48, pivot: [2, 12, 0] },
+    ],
+  },
+  skeleton: {
+    texW: 64, texH: 32,
+    parts: [
+      { part: 'head',  x0: -4, y0: 24, z0: -4, dx: 8, dy: 8,  dz: 8, u: 0,  v: 0,  pivot: [0, 24, 0] },
+      { part: 'torso', x0: -4, y0: 12, z0: -2, dx: 8, dy: 12, dz: 4, u: 16, v: 16, pivot: [0, 12, 0] },
+      { part: 'armR',  x0: -6, y0: 12, z0: -1, dx: 2, dy: 12, dz: 2, u: 40, v: 16, pivot: [-5, 22, 0] },
+      { part: 'armL',  x0: 4,  y0: 12, z0: -1, dx: 2, dy: 12, dz: 2, u: 40, v: 16, pivot: [5, 22, 0], mirror: true },
+      { part: 'legR',  x0: -3, y0: 0,  z0: -1, dx: 2, dy: 12, dz: 2, u: 0,  v: 16, pivot: [-2, 12, 0] },
+      { part: 'legL',  x0: 1,  y0: 0,  z0: -1, dx: 2, dy: 12, dz: 2, u: 0,  v: 16, pivot: [2, 12, 0], mirror: true },
+    ],
+  },
+  creeper: {
+    texW: 64, texH: 32,
+    parts: [
+      { part: 'head',  x0: -4, y0: 18, z0: -4, dx: 8, dy: 8,  dz: 8, u: 0,  v: 0,  pivot: [0, 18, 0] },
+      { part: 'torso', x0: -4, y0: 6,  z0: -2, dx: 8, dy: 12, dz: 4, u: 16, v: 16, pivot: [0, 6, 0] },
+      { part: 'legR',  x0: -4, y0: 0,  z0: 2,  dx: 4, dy: 6,  dz: 4, u: 0,  v: 16, pivot: [-2, 6, 4] },
+      { part: 'legL',  x0: 0,  y0: 0,  z0: 2,  dx: 4, dy: 6,  dz: 4, u: 0,  v: 16, pivot: [2, 6, 4] },
+      { part: 'legL',  x0: -4, y0: 0,  z0: -6, dx: 4, dy: 6,  dz: 4, u: 0,  v: 16, pivot: [-2, 6, -4] },
+      { part: 'legR',  x0: 0,  y0: 0,  z0: -6, dx: 4, dy: 6,  dz: 4, u: 0,  v: 16, pivot: [2, 6, -4] },
+    ],
+  },
+  pig: {
+    texW: 64, texH: 32,
+    parts: [
+      { part: 'head',  x0: -4, y0: 10, z0: -12, dx: 8, dy: 8, dz: 8,  u: 0,  v: 0,  pivot: [0, 12, -6] },
+      { part: 'torso', x0: -5, y0: 6,  z0: -8,  dx: 10, dy: 8, dz: 16, u: 28, v: 8,  pivot: [0, 10, 0] },
+      { part: 'legR',  x0: -5, y0: 0,  z0: 5,   dx: 4, dy: 6, dz: 4,  u: 0,  v: 16, pivot: [-3, 6, 7] },
+      { part: 'legL',  x0: 1,  y0: 0,  z0: 5,   dx: 4, dy: 6, dz: 4,  u: 0,  v: 16, pivot: [3, 6, 7] },
+      { part: 'legL',  x0: -5, y0: 0,  z0: -7,  dx: 4, dy: 6, dz: 4,  u: 0,  v: 16, pivot: [-3, 6, -5] },
+      { part: 'legR',  x0: 1,  y0: 0,  z0: -7,  dx: 4, dy: 6, dz: 4,  u: 0,  v: 16, pivot: [3, 6, -5] },
+    ],
+  },
+};
+
+function mcModelFor(entity) {
+  const k = String(entity.kind || '').replace(/^minecraft:/, '').toLowerCase();
+  if (k === 'skeleton' || k === 'stray' || k === 'wither_skeleton') return MC_MODELS.skeleton;
+  if (k === 'creeper') return MC_MODELS.creeper;
+  if (k === 'pig' || k === 'cow' || k === 'sheep') return MC_MODELS.pig;
+  return MC_MODELS.biped;
+}
+
+// 9 floats per vertex: pos(3), uv(2), normal(3), shade(1)
+function emitMcBox(out, offset, ex, ey, ez, s, texW, texH, sy, cy, rx, pyOff) {
+  const x0 = s.x0 * P, y0 = s.y0 * P, z0 = s.z0 * P;
+  const x1 = (s.x0 + s.dx) * P, y1 = (s.y0 + s.dy) * P, z1 = (s.z0 + s.dz) * P;
+  const px = s.pivot[0] * P, py = s.pivot[1] * P, pz = s.pivot[2] * P;
+  const srx = Math.sin(rx), crx = Math.cos(rx);
+  const { dx, dy, dz, u, v } = s;
+  const fRects = [
+    [u + dz, v, dx, dz],                 // 0: +Y top
+    [u + dz + dx, v, dx, dz],            // 1: -Y bottom
+    [u + dz, v + dz, dx, dy],            // 2: +Z front
+    [u + 2 * dz + dx, v + dz, dx, dy],   // 3: -Z back
+    [u + dz + dx, v + dz, dz, dy],       // 4: +X left
+    [u, v + dz, dz, dy],                 // 5: -X right
+  ];
+  for (let fi = 0; fi < 6; fi++) {
+    const f = FACES[fi];
+    const [ru, rv, rw, rh] = fRects[fi];
+    const ny0 = f.n[1] * crx - f.n[2] * srx;
+    const nz0 = f.n[1] * srx + f.n[2] * crx;
+    const nx = f.n[0] * cy - nz0 * sy;
+    const nz = f.n[0] * sy + nz0 * cy;
+    const ny = ny0;
+    for (let k = 0; k < 6; k++) {
+      const c = f.v[QUAD_ORDER[k]];
+      const lx = c[0] ? x1 : x0;
+      const ly = c[1] ? y1 : y0;
+      const lz = c[2] ? z1 : z0;
+      const ddy = ly - py, ddz = lz - pz;
+      const ry = py + ddy * crx - ddz * srx + pyOff;
+      const rz = pz + ddy * srx + ddz * crx;
+      const wx = ex + lx * cy - rz * sy;
+      const wz = ez + lx * sy + rz * cy;
+      const uvn = faceUv(f.axis, c);
+      let uu = s.mirror ? 1 - uvn[0] : uvn[0];
+      out[offset++] = wx;
+      out[offset++] = ey + ry;
+      out[offset++] = wz;
+      out[offset++] = (ru + uu * rw) / texW;
+      out[offset++] = (rv + (1 - uvn[1]) * rh) / texH;
+      out[offset++] = nx;
+      out[offset++] = ny;
+      out[offset++] = nz;
+      out[offset++] = f.shade;
+    }
+  }
+  return offset;
+}
+
+let entityTexMesh = null;
+function ensureEntityTexMesh(floatsNeeded) {
+  if (!entityTexMesh) {
+    const vao = gl.createVertexArray();
+    const vbo = gl.createBuffer();
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    const stride = 9 * 4;
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, stride, 12);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 3, gl.FLOAT, false, stride, 20);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 1, gl.FLOAT, false, stride, 32);
+    gl.bindVertexArray(null);
+    entityTexMesh = { vao, vbo, data: new Float32Array(Math.max(floatsNeeded, 8192)) };
+  } else if (floatsNeeded > entityTexMesh.data.length) {
+    let cap = entityTexMesh.data.length;
+    while (cap < floatsNeeded) cap *= 2;
+    entityTexMesh.data = new Float32Array(cap);
+  }
+  return entityTexMesh;
+}
+
 function drawEntities(program, viewProj, eye, dn) {
   if (!player.entities.length) return;
-  // Upper bound: each box has 6 faces * 6 vertices * 10 floats = 360 floats.
-  const maxFloats = player.entities.length * Math.max(PLAYER_BOXES.length, MOB_BOXES.length) * 360;
-  const mesh = ensureEntityMesh(maxFloats);
-  const out = mesh.data;
-  let offset = 0;
+  const now = performance.now();
+  const tp = ensureEntityTexProgram();
+  const mesh = ensureEntityTexMesh(16 * 324);
+  gl.useProgram(tp.program);
+  gl.uniformMatrix4fv(tp.uViewProj, false, viewProj);
+  gl.uniform3f(tp.uEye, eye[0], eye[1], eye[2]);
+  gl.uniform3f(tp.uFog, view.fog[0], view.fog[1], view.fog[2]);
+  gl.uniform1f(tp.uFogNear, 1e9);
+  gl.uniform1f(tp.uFogFar, 1e9 + 1);
+  gl.uniform3f(tp.uLight, dn ? dn.light[0] : 1, dn ? dn.light[1] : 1, dn ? dn.light[2] : 1);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.uniform1i(tp.uTex, 0);
+  gl.bindVertexArray(mesh.vao);
+
   for (const entity of player.entities) {
-    if (player.entityId != null && entity.id === player.entityId) continue;
+    if (player.entityId != null && entity.id === player.entityId && !view.topDown) continue;
     const [ex, ey, ez] = entity.pos;
     const dx = ex - eye[0], dz = ez - eye[2];
     if (dx * dx + dz * dz > 1600) continue;
 
-    const skin = entitySkinFor(entity);
-    const isPlayer = entity.player;
-    const boxes = isPlayer ? PLAYER_BOXES : MOB_BOXES;
-    const yaw = ((entity.yaw || 0) * Math.PI) / 180;
-    const sy = Math.sin(yaw), cy = Math.cos(yaw);
+    const url = entityTexUrl(entity);
+    if (!url) continue;
+    const tex = getEntityTexture(url);
+    if (!tex.ready) continue;
 
-    for (const box of boxes) {
-      const slotFor = skin[box.tex];
-      for (let fi = 0; fi < 6; fi++) {
-        const f = FACES[fi];
-        const nx = f.n[0] * cy - f.n[2] * sy;
-        const nz = f.n[0] * sy + f.n[2] * cy;
-        const ny = f.n[1];
-        const shade = f.shade;
-        for (let k = 0; k < 6; k++) {
-          const c = f.v[QUAD_ORDER[k]];
-          const lx = c[0] ? box.x1 : box.x0;
-          const ly = c[1] ? box.y1 : box.y0;
-          const lz = c[2] ? box.z1 : box.z0;
-          const wx = ex + lx * cy - lz * sy;
-          const wz = ez + lx * sy + lz * cy;
-          const uv = faceUv(f.axis, c);
-          out[offset++] = wx;
-          out[offset++] = ey + ly;
-          out[offset++] = wz;
-          out[offset++] = uv[0];
-          out[offset++] = uv[1];
-          out[offset++] = slotFor;
-          out[offset++] = nx;
-          out[offset++] = ny;
-          out[offset++] = nz;
-          out[offset++] = shade;
-        }
-      }
+    const model = mcModelFor(entity);
+    const yaw = ((entity.yaw || 0) * Math.PI) / 180;
+    const headPitch = ((entity.pitch || 0) * Math.PI) / 180;
+    const sy = Math.sin(yaw), cy = Math.cos(yaw);
+    const anim = updateEntityAnim(entity, now);
+    const moveAmp = Math.min(1, anim.speed / 4.2) * 0.78;
+    const swingVal = Math.sin(anim.phase) * moveAmp;
+    const idleSway = Math.sin(now * 0.002 + entity.id) * 0.04;
+    const attackRx = anim.swing > 0 ? -Math.sin(anim.swing * Math.PI) * 1.15 : 0;
+    const isZombie = String(entity.kind || '').includes('zombie');
+    const sneaking = Boolean(entity.sneaking);
+    const sneakTilt = sneaking ? 0.38 : 0;
+    const sneakY = sneaking ? -0.18 : 0;
+
+    let offset = 0;
+    const out = mesh.data;
+    for (const s of model.parts) {
+      let rx = 0, pyOff = 0;
+      if (s.part === 'head') { rx = headPitch; pyOff = sneakY * 0.9; }
+      else if (s.part === 'torso') { rx = sneakTilt; pyOff = sneakY * 0.5; }
+      else if (s.part === 'armL') { rx = (isZombie ? -1.4 : 0) - swingVal * (isZombie ? 0.2 : 1) + idleSway + sneakTilt * 0.5; pyOff = sneakY * 0.5; }
+      else if (s.part === 'armR') { rx = (isZombie ? -1.4 : 0) + swingVal * (isZombie ? 0.2 : 1) - idleSway + attackRx + sneakTilt * 0.5; pyOff = sneakY * 0.5; }
+      else if (s.part === 'legL') { rx = swingVal; }
+      else if (s.part === 'legR') { rx = -swingVal; }
+      offset = emitMcBox(out, offset, ex, ey, ez, s, tex.w, tex.h, sy, cy, rx, pyOff);
+    }
+    if (offset > 0) {
+      gl.bindTexture(gl.TEXTURE_2D, tex.tex);
+      gl.bindBuffer(gl.ARRAY_BUFFER, mesh.vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, out.subarray(0, offset), gl.DYNAMIC_DRAW);
+      gl.drawArrays(gl.TRIANGLES, 0, offset / 9);
     }
   }
-
-  if (!offset) return;
-  gl.bindBuffer(gl.ARRAY_BUFFER, mesh.vbo);
-  gl.bufferData(gl.ARRAY_BUFFER, out.subarray(0, offset), gl.DYNAMIC_DRAW);
-  gl.useProgram(program.program);
-  gl.uniformMatrix4fv(program.uViewProj, false, viewProj);
-  gl.uniform3f(program.uEye, eye[0], eye[1], eye[2]);
-  gl.uniform3f(program.uFog, view.fog[0], view.fog[1], view.fog[2]);
-  gl.uniform1f(program.uFogNear, 1e9);
-  gl.uniform1f(program.uFogFar, 1e9 + 1);
-  gl.uniform3f(program.uLight, dn ? dn.light[0] : 1, dn ? dn.light[1] : 1, dn ? dn.light[2] : 1);
-  gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, atlasTexture);
-  gl.uniform1i(program.uAtlas, 0);
-  gl.bindVertexArray(mesh.vao);
-  gl.drawArrays(gl.TRIANGLES, 0, offset / 10);
   gl.bindVertexArray(null);
 }
 

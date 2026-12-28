@@ -2,3 +2,7 @@
 **/__pycache__
 *.pyc
 /tmp
+
+# Local extracted entity & armor textures
+web/assets/entity/
+web/assets/armor/
