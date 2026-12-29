@@ -223,6 +223,12 @@ docs/             protocol notes, architecture, library guide
 CHANGELOG.md      release notes
 ```
 
+## Local test server
+
+`tools/paper-test-server/start.sh` runs a lightweight Paper 1.20.1 server: flat world,
+no mob or animal spawning, day/night cycle on, RCON enabled. `DEMO=1` also summons
+armored test mobs. See [`tools/paper-test-server/README.md`](tools/paper-test-server/README.md).
+
 ## Tests
 
 ```bash

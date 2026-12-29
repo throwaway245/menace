@@ -208,6 +208,8 @@ pub struct Entity {
     pub on_ground: bool,
     /// true for `Spawn Player` entities
     pub is_player: bool,
+    /// Raw item ids for `[boots, leggings, chestplate, helmet]` (0 = empty).
+    pub armor: [i32; 4],
 }
 
 impl Entity {
@@ -224,6 +226,7 @@ impl Entity {
             head_yaw: 0.0,
             on_ground: true,
             is_player: false,
+            armor: [0; 4],
         }
     }
 }

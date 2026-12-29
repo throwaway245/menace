@@ -208,15 +208,20 @@ pub fn encode_state(
 
     let mut list = Vec::new();
     for entity in entities.iter().take(entity_limit) {
-        list.push(
-            Json::obj()
-                .with("id", entity.id as i64)
-                .with("kind", entity.kind_name.clone())
-                .with("pos", vec3_json(entity.position))
-                .with("yaw", entity.yaw as f64)
-                .with("pitch", entity.pitch as f64)
-                .with("player", entity.is_player),
-        );
+        let mut obj = Json::obj()
+            .with("id", entity.id as i64)
+            .with("kind", entity.kind_name.clone())
+            .with("pos", vec3_json(entity.position))
+            .with("yaw", entity.yaw as f64)
+            .with("pitch", entity.pitch as f64)
+            .with("player", entity.is_player);
+        if entity.armor.iter().any(|&id| id != 0) {
+            obj = obj.with(
+                "armor_ids",
+                Json::Array(entity.armor.iter().map(|&id| Json::Int(id as i64)).collect()),
+            );
+        }
+        list.push(obj);
     }
     root = root.with("entities", Json::Array(list));
 
@@ -341,6 +346,41 @@ mod tests {
         assert_eq!(
             parsed.path("players.0.display").and_then(|v| v.as_str()),
             Some("Menace")
+        );
+        assert_eq!(
+            parsed.path("player.view_distance").and_then(|v| v.as_i64()),
+            Some(8)
+        );
+    }
+
+    #[test]
+    fn chat_json_includes_optional_sender() {
+        let with_sender = encode_chat(3, "hello", r#"{"text":"hello"}"#, Some("Steve"), false);
+        let parsed = Json::parse(&with_sender).expect("valid json");
+        assert_eq!(parsed.get("sender").and_then(|v| v.as_str()), Some("Steve"));
+        assert_eq!(parsed.get("text").and_then(|v| v.as_str()), Some("hello"));
+
+        let without_sender = encode_chat(4, "hi", r#"{"text":"hi"}"#, None, true);
+        let parsed2 = Json::parse(&without_sender).expect("valid json");
+        assert!(parsed2.get("sender").is_none());
+        assert_eq!(parsed2.get("overlay").and_then(|v| v.as_bool()), Some(true));
+    }
+
+    #[test]
+    fn state_json_emits_armor_ids_only_when_equipped() {
+        let player = PlayerState::default();
+        let bare = Entity::default();
+        let mut geared = Entity {
+            id: 7,
+            ..Default::default()
+        };
+        geared.armor = [0, 0, 0, 782];
+        let json = encode_state(&player, &[bare, geared], &[], 32, 1, 0, true);
+        let parsed = Json::parse(&json).expect("valid json");
+        assert!(parsed.path("entities.0.armor_ids").is_none());
+        assert_eq!(
+            parsed.path("entities.1.armor_ids.3").and_then(|v| v.as_i64()),
+            Some(782)
         );
     }
 }

@@ -1449,6 +1449,17 @@ fn handle_packet(
         Packet::SetHeldItem(slot) => {
             shared.state.write().unwrap().held_slot = slot;
         }
+        Packet::SetEquipment { entity_id, slots } => {
+            let mut entities = shared.entities.write().unwrap();
+            if let Some(entity) = entities.get_mut(&entity_id) {
+                for (slot, item_id, count) in slots {
+                    // Equipment slot ids: 2=boots, 3=leggings, 4=chestplate, 5=helmet.
+                    if (2..=5).contains(&slot) {
+                        entity.armor[(slot - 2) as usize] = if count > 0 { item_id } else { 0 };
+                    }
+                }
+            }
+        }
         Packet::OpenScreen { title, .. } => {
             // container titles are translation keys such as "container.chest"
             let title = title.trim_start_matches("container.").replace('_', " ");
