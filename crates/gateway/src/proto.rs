@@ -369,11 +369,8 @@ mod tests {
     #[test]
     fn state_json_emits_armor_ids_only_when_equipped() {
         let player = PlayerState::default();
-        let bare = Entity::default();
-        let mut geared = Entity {
-            id: 7,
-            ..Default::default()
-        };
+        let bare = Entity::new(6);
+        let mut geared = Entity::new(7);
         geared.armor = [0, 0, 0, 782];
         let json = encode_state(&player, &[bare, geared], &[], 32, 1, 0, true);
         let parsed = Json::parse(&json).expect("valid json");
