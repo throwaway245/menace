@@ -33,10 +33,11 @@ pub mod physics;
 pub mod state;
 
 pub use bot::{ping, split_addr, Auth, Bot, BotConfig, BotError, BotShared, TICK_MS};
-pub use events::{BlockChange, Command, Event, Face, Hand, Task};
+pub use events::{BlockChange, ClickMode, Command, Event, Face, Hand, Task};
 pub use physics::{look_vector, pitch_to, yaw_to};
 pub use state::{
-    ChatEntry, Entity, Input, ItemStack, PlayerInfo, PlayerState, Snapshot, Uuid, Vec3,
+    ChatEntry, Container, Entity, Input, ItemStack, PlayerInfo, PlayerState, Snapshot, Uuid, Vec3,
+    PLAYER_INVENTORY_SLOTS,
 };
 
 /// Re-exported so downstream crates only need one dependency.

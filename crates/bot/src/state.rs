@@ -83,6 +83,49 @@ impl ItemStack {
     }
 }
 
+/// The player inventory (window 0) as the server numbers it: 0 is the
+/// crafting result, 1–4 the crafting grid, 5–8 armor (boots, leggings,
+/// chestplate, helmet), 9–35 the main inventory, 36–44 the hotbar and 45 the
+/// off-hand slot.
+pub const PLAYER_INVENTORY_SLOTS: usize = 46;
+
+/// A container the bot currently has open (chest, furnace, crafting table…).
+/// Window id 0 is the player inventory and never becomes a `Container`; every
+/// other window arrives through `Open Screen` and is filled in by
+/// `Set Container Content` / `Set Container Slot` as the server sends it.
+#[derive(Clone, Debug)]
+pub struct Container {
+    pub window_id: u8,
+    /// numeric menu id (`Registries::menu_id` maps it to a name)
+    pub menu_type: i32,
+    /// title as the server sent it, e.g. "Chest"
+    pub title: String,
+    /// the server's revision counter; repeated in `Click Container`
+    pub state_id: i32,
+    /// slots in the server's numbering for this window
+    pub slots: Vec<ItemStack>,
+}
+
+impl Container {
+    /// First item in the container matching an item id, as `Some((slot, stack))`.
+    pub fn find(&self, item_id: i32) -> Option<(usize, ItemStack)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .find(|(_, stack)| stack.item_id == item_id && !stack.is_empty())
+            .map(|(i, stack)| (i, *stack))
+    }
+
+    /// Total item count of one item id across all slots.
+    pub fn count_of(&self, item_id: i32) -> i64 {
+        self.slots
+            .iter()
+            .filter(|stack| stack.item_id == item_id)
+            .map(|stack| stack.count.max(0) as i64)
+            .sum()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PlayerState {
     pub entity_id: i32,
@@ -100,6 +143,12 @@ pub struct PlayerState {
     pub dimension: String,
     pub dimension_type: String,
     pub world_time: i64,
+    /// The server's total day counter from `Time Update` — drives the moon
+    /// phase shown by the web viewer.
+    pub world_age: i64,
+    /// The block the bot is currently digging in survival mode, with progress
+    /// 0..1 — the web viewer draws the matching crack overlay from it.
+    pub digging: Option<(i32, i32, i32, f32)>,
     pub held_slot: i8,
     pub xp_level: i32,
     pub alive: bool,
@@ -107,6 +156,12 @@ pub struct PlayerState {
     pub sprinting: bool,
     pub sneaking: bool,
     pub hotbar: [ItemStack; 9],
+    /// The full player inventory (window 0) in the server's slot numbering —
+    /// armor, crafting grid, main inventory, hotbar and off-hand.  `hotbar`
+    /// mirrors slots 36–44 for convenience.
+    pub inventory: Vec<ItemStack>,
+    /// The container the bot currently has open, if any (`Open Screen`).
+    pub container: Option<Container>,
     pub view_distance: i32,
     /// Last `Set Default Spawn Position`, if the server sent one.
     pub spawn: Option<Vec3>,
@@ -144,6 +199,8 @@ impl Default for PlayerState {
             dimension: "minecraft:overworld".into(),
             dimension_type: "minecraft:overworld".into(),
             world_time: 0,
+            world_age: 0,
+            digging: None,
             held_slot: 0,
             xp_level: 0,
             alive: true,
@@ -151,6 +208,8 @@ impl Default for PlayerState {
             sprinting: false,
             sneaking: false,
             hotbar: [ItemStack::default(); 9],
+            inventory: vec![ItemStack::default(); PLAYER_INVENTORY_SLOTS],
+            container: None,
             view_distance: 8,
             spawn: None,
             connected: false,

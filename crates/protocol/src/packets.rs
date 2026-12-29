@@ -321,9 +321,12 @@ pub enum Packet {
         count: i8,
     },
     /// Whole inventory of a window (`Set Container Content`).  Each slot is
-    /// `(item id, count)`; an empty slot is `(0, 0)`.
+    /// `(item id, count)`; an empty slot is `(0, 0)`.  `state_id` is the
+    /// server's revision counter for that window; `Click Container` must
+    /// repeat it so the server can reconcile our prediction.
     WindowItems {
         window_id: u8,
+        state_id: i32,
         slots: Vec<(i32, i8)>,
     },
     OpenScreen {
@@ -718,14 +721,18 @@ pub fn play_packet(id: i32, data: &[u8], section_count: usize) -> Result<Packet>
         }
         clientbound::play::SET_CONTAINER_CONTENT => {
             let window_id = r.u8()?;
-            let _state_id = r.varint()?;
+            let state_id = r.varint()?;
             let n = r.varint()?;
             let mut slots = Vec::new();
             for _ in 0..n.max(0) {
                 slots.push(read_slot(&mut r)?);
             }
             let _carried = read_slot(&mut r)?;
-            Packet::WindowItems { window_id, slots }
+            Packet::WindowItems {
+                window_id,
+                state_id,
+                slots,
+            }
         }
         clientbound::play::SET_CONTAINER_SLOT => {
             let window_id = r.u8()?;

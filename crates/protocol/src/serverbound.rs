@@ -299,6 +299,54 @@ pub fn set_creative_mode_slot(slot: i16, clicked_item: &[u8]) -> Built {
     finish(w, serverbound::play::SET_CREATIVE_MODE_SLOT)
 }
 
+/// The `Slot` wire format: `present bool, item id VarInt, count i8, NBT`
+/// (we always write a bare TAG_End because we do not track item components).
+pub fn slot_bytes(item_id: i32, count: i8) -> Vec<u8> {
+    let mut w = Writer::new();
+    if item_id != 0 && count != 0 {
+        w.bool(true).varint(item_id).i8(count).u8(0);
+    } else {
+        w.bool(false);
+    }
+    w.into_inner()
+}
+
+/// `Click Container` — press a slot in an open window.  `changed` is our view
+/// of the slots we think the click affects (an empty list is accepted; the
+/// server reconciles with `Set Container Slot`).  `carried` is the stack held
+/// on the cursor, if any.
+pub fn click_container(
+    state_id: i32,
+    slot: i16,
+    button: i8,
+    mode: i32,
+    changed: &[(i16, i32, i8)],
+    carried: Option<(i32, i8)>,
+) -> Built {
+    let mut w = Writer::new();
+    w.varint(state_id)
+        .i16(slot)
+        .i8(button)
+        .varint(mode)
+        .varint(changed.len() as i32);
+    for (position, item_id, count) in changed {
+        w.i16(*position).bytes(&slot_bytes(*item_id, *count));
+    }
+    match carried {
+        Some((item_id, count)) => w.bytes(&slot_bytes(item_id, count)),
+        None => w.bool(false),
+    };
+    finish(w, serverbound::play::CLICK_CONTAINER)
+}
+
+/// `Close Container` — tell the server a window was closed (the server then
+/// confirms with its own `Close Container`).
+pub fn close_container(window_id: u8) -> Built {
+    let mut w = Writer::new();
+    w.u8(window_id);
+    finish(w, serverbound::play::CLOSE_CONTAINER)
+}
+
 /// `Player Session` — required by vanilla servers on 1.20.1 to fight "chat
 /// reporting" problems; we announce an unsupported session.
 pub fn player_session(uuid: u128, session: &[u8]) -> Built {
@@ -354,5 +402,55 @@ mod tests {
         assert_eq!(r.i8().unwrap(), 1);
         assert_eq!(r.varint().unwrap(), 7);
         assert!(r.is_empty());
+    }
+
+    #[test]
+    fn slot_bytes_shape() {
+        // present slot: bool, VarInt id, i8 count, TAG_End
+        let bytes = slot_bytes(1, 64);
+        let mut r = Reader::new(&bytes);
+        assert!(r.bool().unwrap());
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.i8().unwrap(), 64);
+        assert_eq!(r.u8().unwrap(), 0);
+        assert!(r.is_empty());
+        // an empty slot is a single 0 byte
+        assert_eq!(slot_bytes(0, 0), vec![0]);
+    }
+
+    #[test]
+    fn click_container_layout() {
+        let (id, payload) = click_container(
+            42,
+            -999, // the cursor slot
+            0,
+            0, // Pickup
+            &[(10, 5, 3)],
+            Some((7, 12)),
+        );
+        assert_eq!(id, serverbound::play::CLICK_CONTAINER);
+        let mut r = Reader::new(&payload);
+        assert_eq!(r.varint().unwrap(), 42); // state id
+        assert_eq!(r.i16().unwrap(), -999); // slot
+        assert_eq!(r.i8().unwrap(), 0); // button
+        assert_eq!(r.varint().unwrap(), 0); // mode
+        assert_eq!(r.varint().unwrap(), 1); // changed slot count
+        assert_eq!(r.i16().unwrap(), 10); // changed slot position
+        assert!(r.bool().unwrap()); // changed slot present
+        assert_eq!(r.varint().unwrap(), 5);
+        assert_eq!(r.i8().unwrap(), 3);
+        assert_eq!(r.u8().unwrap(), 0); // TAG_End
+        assert!(r.bool().unwrap()); // carried item present
+        assert_eq!(r.varint().unwrap(), 7);
+        assert_eq!(r.i8().unwrap(), 12);
+        assert_eq!(r.u8().unwrap(), 0); // TAG_End
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn close_container_layout() {
+        let (id, payload) = close_container(2);
+        assert_eq!(id, serverbound::play::CLOSE_CONTAINER);
+        assert_eq!(payload, vec![2]);
     }
 }

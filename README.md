@@ -33,6 +33,9 @@ Works today, against a vanilla **1.20.1 (protocol 763)** server:
 * chunk data + light + block entities, palette decoding, world storage
 * movement (walk / sprint / sneak / jump / fly), server-side position corrections
 * digging (survival break times *and* creative instant break), placing, hotbar, creative inventory
+* inventories and containers: the full player inventory (armor, crafting grid, main, hotbar,
+  off-hand) plus every opened chest/furnace/crafting table, with vanilla-style container clicks
+  (`click_container` with `ClickMode::Pickup`/`QuickMove`/`Swap`/…)
 * chat, player list, entity spawn/move, health, deaths, respawn, world time
 * a browser client: WebGL2 renderer with Minecraft-accurate sky/clouds/stars,
   exact box-UV entity models & animations, XP bar with centered level, mouse-look,
@@ -44,7 +47,8 @@ Works today, against a vanilla **1.20.1 (protocol 763)** server:
 
 Not implemented (yet): other protocol versions, block *textures* (colours are derived from
 the vanilla texture averages plus biome tints), entity models/animation, sounds,
-inventory screens beyond the hotbar, and redstone-level prediction.
+container screens in the browser UI (the bot tracks them and exposes them as
+events/commands — see `docs/library.md`), and redstone-level prediction.
 
 ---
 

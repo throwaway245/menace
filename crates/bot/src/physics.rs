@@ -199,6 +199,12 @@ fn collides_below(world: &World, pos: Vec3) -> bool {
 
 /// Horizontal movement, one axis at a time so we slide along walls.
 fn move_horizontal(world: &World, state: &mut PlayerState, dx: f64, dz: f64) {
+    // Vanilla's `maybeBackOffFromEdge`: while sneaking on the ground, shrink
+    // each axis until its footprint would still have ground below — a
+    // sneaking player never walks off the block they stand on.  This also
+    // stops sneak-step-ups, exactly like holding shift in vanilla.
+    let dx = back_off_from_edge(world, state, dx, true);
+    let dz = back_off_from_edge(world, state, dz, false);
     let start = state.position;
     let intended = Vec3::new(start.x + dx, start.y, start.z + dz);
     // Vanilla's `maxUpStep`: if the intended footprint is obstructed, try to
@@ -212,6 +218,46 @@ fn move_horizontal(world: &World, state: &mut PlayerState, dx: f64, dz: f64) {
     }
     state.position = sweep(world, start, dx, true);
     state.position = sweep(world, state.position, dz, false);
+}
+
+/// Vanilla's `maxUpStep` for a walking player: how far below the feet we look
+/// for ground when deciding whether a step is safe.
+const MAX_UP_STEP: f64 = 0.6;
+
+/// While sneaking on the ground, shrink the attempted axis move in 0.05 steps
+/// until the box moved by the remainder still rests on ground within
+/// `MAX_UP_STEP` below the feet.  A sneaking player therefore stops at the
+/// edge instead of walking off it.
+fn back_off_from_edge(world: &World, state: &PlayerState, mut amount: f64, is_x: bool) -> f64 {
+    if state.flying || !state.sneaking || !state.on_ground || amount == 0.0 {
+        return amount;
+    }
+    let half = PLAYER_WIDTH / 2.0;
+    let has_ground_with = |offset: f64| -> bool {
+        let (dx, dz) = if is_x { (offset, 0.0) } else { (0.0, offset) };
+        world.box_collides(
+            (
+                state.position.x + dx - half,
+                state.position.y - MAX_UP_STEP,
+                state.position.z + dz - half,
+            ),
+            (
+                state.position.x + dx + half,
+                state.position.y,
+                state.position.z + dz + half,
+            ),
+        )
+    };
+    while amount != 0.0 && !has_ground_with(amount) {
+        if amount.abs() <= 0.05 {
+            amount = 0.0;
+        } else if amount > 0.0 {
+            amount -= 0.05;
+        } else {
+            amount += 0.05;
+        }
+    }
+    amount
 }
 
 fn sweep(world: &World, start: Vec3, amount: f64, is_x: bool) -> Vec3 {
@@ -439,5 +485,100 @@ mod tests {
             let len = (ex * ex + ez * ez).sqrt();
             assert!((lx - ex / len).abs() < 1e-4 && (lz - ez / len).abs() < 1e-4, "target ({tx},{tz}) yaw {yaw}");
         }
+    }
+
+    /// An 8×8 stone island at y=4 (top surface y=5) with nothing around it.
+    fn island_world() -> World {
+        let mut world = World::new(-64, 384);
+        world.ensure_chunk(0, 0);
+        let stone = BlockTable::get().state_id("stone").unwrap();
+        for x in 0..8 {
+            for z in 0..8 {
+                world.set_block(x, 4, z, stone);
+            }
+        }
+        world
+    }
+
+    #[test]
+    fn sneaking_stops_at_the_edge() {
+        let world = island_world();
+        let mut state = PlayerState::default();
+        // center of the island, facing +Z (towards the edge at z = 8..9)
+        state.position = Vec3::new(4.5, 5.0, 4.5);
+        let input = Input {
+            forward: 1.0,
+            yaw: Some(0.0),
+            sneak: true,
+            ..Default::default()
+        };
+        for _ in 0..200 {
+            tick(&world, &mut state, &input);
+        }
+        assert!(
+            state.on_ground,
+            "fell off while sneaking: pos {:?}",
+            state.position
+        );
+        assert!(
+            (state.position.y - 5.0).abs() < 0.01,
+            "sneaking fell off: y = {}",
+            state.position.y
+        );
+        // the box front edge is 0.3 from the center; it must not pass the
+        // block face at z = 8 (vanilla settles with the box hanging over by
+        // at most the shrunken step, so the center stays below ~8.7)
+        assert!(
+            state.position.z < 8.75,
+            "sneaking walked off the edge: z = {}",
+            state.position.z
+        );
+        assert!(
+            state.position.z > 5.0,
+            "sneaking did not move at all: z = {}",
+            state.position.z
+        );
+    }
+
+    #[test]
+    fn walking_off_the_edge_falls() {
+        let world = island_world();
+        let mut state = PlayerState::default();
+        state.position = Vec3::new(4.5, 5.0, 4.5);
+        let input = Input {
+            forward: 1.0,
+            yaw: Some(0.0),
+            ..Default::default()
+        };
+        for _ in 0..150 {
+            tick(&world, &mut state, &input);
+        }
+        assert!(
+            state.position.z > 8.0 || state.position.y < 4.5,
+            "expected to leave the island: pos {:?}",
+            state.position
+        );
+    }
+
+    #[test]
+    fn sneaking_on_open_ground_moves_normally() {
+        let world = flat_world(64);
+        let mut state = PlayerState::default();
+        state.position = Vec3::new(8.0, 65.0, 8.0);
+        let input = Input {
+            forward: 1.0,
+            yaw: Some(0.0),
+            sneak: true,
+            ..Default::default()
+        };
+        let start_z = state.position.z;
+        for _ in 0..40 {
+            tick(&world, &mut state, &input);
+        }
+        assert!(
+            state.position.z - start_z > 0.5,
+            "sneaking barely moved: dz = {}",
+            state.position.z - start_z
+        );
     }
 }

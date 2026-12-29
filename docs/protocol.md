@@ -234,5 +234,7 @@ payload is a JSON chat component — `crates/json` parses it and `plain()` flatt
 
 * Protocol versions other than 763. The play packet ids are version specific; 1.20.2+ also moved
   configuration into its own state, which this client does not implement.
-* Light, block entities beyond best effort, entities' metadata/models, sounds, inventories
-  beyond the hotbar, scoreboards, teams, maps, and everything else that only affects pixels.
+* Light, block entities beyond best effort, entities' metadata/models, sounds, scoreboards,
+  teams, maps, and everything else that only affects pixels. (Inventories *are* tracked since
+  0.2.0: the player inventory, open containers and container clicks — see `docs/library.md`;
+  what is missing is rendering container screens in the browser and item NBT.)

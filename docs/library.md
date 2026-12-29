@@ -98,6 +98,40 @@ bot.place_block(x, y + 1, z, Face::Top);
 and the resulting `Event::BlockChanged` tells you what the server did. `Face` is
 `Bottom`/`Top`/`North`/`South`/`West`/`East`.
 
+## Inventories and containers
+
+The bot mirrors what the server says about the player's own inventory and about any container it
+opens (right-clicking a chest — for example with the `Task::Use` order):
+
+```rust
+// the player inventory (window 0) in the server's slot numbering:
+// 0 crafting result, 1-4 crafting grid, 5-8 armor, 9-35 main, 36-44 hotbar, 45 off-hand
+for (slot, stack) in bot.inventory().iter().enumerate() {
+    if !stack.is_empty() {
+        println!("slot {slot}: item {} x{}", stack.item_id, stack.count);
+    }
+}
+
+// walk to a chest and use it (opens the window), then read it:
+bot.order(Task::Use { x, y, z });
+// ...wait for Event::ContainerOpened { window_id, title, .. }
+if let Some(container) = bot.container() {
+    println!("{}: {} slots", container.title, container.slots.len());
+    println!("contains {} cobblestone", container.count_of(4 /* cobblestone item id */));
+
+    // shift-click the first item across into/out of the chest, vanilla-style
+    if let Some((slot, _)) = container.find(4) {
+        bot.click_container(container.window_id, slot as i16, 1, ClickMode::QuickMove);
+    }
+    bot.close_container();
+}
+```
+
+Events keep you current: `ContainerOpened` (window opened), `ContainerUpdated` (full content
+arrived), `ContainerSlotChanged` (one slot changed) and `ContainerClosed`. `ClickMode::Pickup`
+with button 0 picks a stack onto the cursor, button 1 takes half; `ClickMode::Throw` drops items;
+`ClickMode::Swap` presses with a hotbar number (button = 0–8).
+
 ## Chat and commands
 
 ```rust
