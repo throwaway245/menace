@@ -29,11 +29,12 @@ use menace_protocol::serverbound as sb;
 use menace_protocol::ProtocolVersion;
 use menace_world::{Registries, World};
 
-use crate::events::{BlockChange, Command, Event, Face, Hand, Task};
+use crate::events::{BlockChange, ClickMode, Command, Event, Face, Hand, Task};
 use crate::path::{self, Cell};
 use crate::physics;
 use crate::state::{
-    ChatEntry, Entity, Input, ItemStack, PlayerInfo, PlayerState, Snapshot, Uuid, Vec3,
+    ChatEntry, Container, Entity, Input, ItemStack, PlayerInfo, PlayerState, Snapshot, Uuid, Vec3,
+    PLAYER_INVENTORY_SLOTS,
 };
 
 pub const TICK_MS: u64 = 50;
@@ -538,6 +539,42 @@ impl Bot {
 
     pub fn set_held_slot(&self, slot: i8) {
         self.send(Command::SetHeldSlot(slot));
+    }
+
+    /// The full player inventory (window 0) in the server's slot numbering:
+    /// 0 crafting result, 1–4 crafting grid, 5–8 armor, 9–35 main inventory,
+    /// 36–44 hotbar, 45 off-hand.
+    pub fn inventory(&self) -> Vec<ItemStack> {
+        self.shared.state.read().unwrap().inventory.clone()
+    }
+
+    /// The container the bot currently has open, if any.  Open one by sending
+    /// the [`Task::Use`] click order for the block (right-clicking a chest).
+    pub fn container(&self) -> Option<Container> {
+        self.shared
+            .state
+            .read()
+            .unwrap()
+            .container
+            .clone()
+    }
+
+    /// Press a slot in an open container, vanilla-click style.  Common uses:
+    /// `click_container(id, slot, 1, ClickMode::QuickMove)` shift-clicks a
+    /// stack across the window; `click_container(id, slot, 0,
+    /// ClickMode::Pickup)` picks it up onto the cursor.
+    pub fn click_container(&self, window_id: u8, slot: i16, button: i8, mode: ClickMode) {
+        self.send(Command::ClickContainer {
+            window_id,
+            slot,
+            button,
+            mode,
+        });
+    }
+
+    /// Close the open container (no-op when nothing is open).
+    pub fn close_container(&self) {
+        self.send(Command::CloseContainer);
     }
 
     pub fn respawn(&self) {
@@ -1101,6 +1138,36 @@ fn handle_command(
             let _ = conn.write_packet(id, &payload);
             shared.state.write().unwrap().held_slot = slot;
         }
+        Command::ClickContainer {
+            window_id,
+            slot,
+            button,
+            mode,
+        } => {
+            // the server reconciles clicks against the state id it last sent
+            let state_id = {
+                let state = shared.state.read().unwrap();
+                state
+                    .container
+                    .as_ref()
+                    .filter(|c| c.window_id == window_id)
+                    .map(|c| c.state_id)
+                    .unwrap_or(0)
+            };
+            let (id, payload) = sb::click_container(state_id, slot, button, mode.id(), &[], None);
+            let _ = conn.write_packet(id, &payload);
+        }
+        Command::CloseContainer => {
+            let window_id = {
+                let mut state = shared.state.write().unwrap();
+                state.container.take().map(|c| c.window_id)
+            };
+            if let Some(window_id) = window_id {
+                let (id, payload) = sb::close_container(window_id);
+                let _ = conn.write_packet(id, &payload);
+                let _ = ev_tx.send(Event::ContainerClosed { window_id });
+            }
+        }
         Command::Raw { id, payload } => {
             let _ = conn.write_packet(id, &payload);
         }
@@ -1307,6 +1374,17 @@ fn build_creative_slot(item: &str, count: i8) -> Option<Vec<u8>> {
     Some(w.into_inner())
 }
 
+/// `Set Container Content` for window 0: pad the server's slot list out to
+/// the standard 46 player inventory slots (older or lazy servers may send
+/// fewer).
+fn full_player_inventory(slots: &[(i32, i8)]) -> Vec<ItemStack> {
+    let mut out = vec![ItemStack::default(); PLAYER_INVENTORY_SLOTS];
+    for (i, &(item_id, count)) in slots.iter().take(PLAYER_INVENTORY_SLOTS).enumerate() {
+        out[i] = ItemStack { item_id, count };
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // packet handling
 // ---------------------------------------------------------------------------
@@ -1460,35 +1538,107 @@ fn handle_packet(
                 }
             }
         }
-        Packet::OpenScreen { title, .. } => {
-            // container titles are translation keys such as "container.chest"
+        Packet::OpenScreen { window_id, menu_type, title } => {
+            // container titles are translation keys such as "container.chest";
+            // custom names arrive as plain text already
             let title = title.trim_start_matches("container.").replace('_', " ");
-            set_notice(shared, format!("opened {title}"));
+            if window_id != 0 {
+                // window 0 is the player's own inventory: never a container
+                let container = Container {
+                    window_id,
+                    menu_type,
+                    title: title.clone(),
+                    state_id: 0,
+                    slots: Vec::new(),
+                };
+                let _ = ev_tx.send(Event::ContainerOpened {
+                    window_id,
+                    menu_type,
+                    title: title.clone(),
+                });
+                shared.state.write().unwrap().container = Some(container);
+                set_notice(shared, format!("opened {title}"));
+            } else {
+                shared.state.write().unwrap().container = None;
+            }
         }
-        Packet::WindowItems { window_id, slots } => {
+        Packet::WindowItems { window_id, state_id, slots } => {
             // window 0 is the player's inventory: hotbar is slots 36..=44
             if window_id == 0 {
                 let mut state = shared.state.write().unwrap();
+                state.inventory = full_player_inventory(&slots);
                 for (i, &(item_id, count)) in slots.iter().skip(36).take(9).enumerate() {
                     state.hotbar[i] = ItemStack { item_id, count };
+                }
+                if let Some(container) = state.container.as_mut() {
+                    if container.window_id == 0 {
+                        container.slots.clear();
+                    }
+                }
+            } else {
+                let mut state = shared.state.write().unwrap();
+                if let Some(container) = state.container.as_mut() {
+                    if container.window_id == window_id {
+                        container.slots = slots
+                            .iter()
+                            .map(|&(item_id, count)| ItemStack { item_id, count })
+                            .collect();
+                        // only a real revision advances the counter
+                        if state_id != 0 {
+                            container.state_id = state_id;
+                        }
+                        let _ = ev_tx.send(Event::ContainerUpdated { window_id });
+                    }
                 }
             }
         }
         Packet::SetContainerSlot {
+            window_id,
+            state_id,
             slot,
             item_id,
             count,
-            ..
         } => {
-            if (36..=44).contains(&slot) {
-                let index = (slot - 36) as usize;
-                let stack = ItemStack { item_id, count };
-                let mut state = shared.state.write().unwrap();
-                state.hotbar[index] = stack;
-                let _ = ev_tx.send(Event::HotbarChanged {
-                    slot: index as i8,
-                    item: stack,
-                });
+            if slot < 0 {
+                // slot -1 is the cursor stack; we do not track it
+                return Ok(());
+            }
+            let stack = ItemStack { item_id, count };
+            let mut state = shared.state.write().unwrap();
+            if window_id == 0 {
+                let index = slot as usize;
+                if index < state.inventory.len() {
+                    state.inventory[index] = stack;
+                }
+                if (36..=44).contains(&slot) {
+                    let index = (slot - 36) as usize;
+                    state.hotbar[index] = stack;
+                    let _ = ev_tx.send(Event::HotbarChanged {
+                        slot: index as i8,
+                        item: stack,
+                    });
+                }
+            } else if let Some(container) = state.container.as_mut() {
+                if container.window_id == window_id {
+                    // grow defensively: the slot list may trail the edits
+                    let index = slot as usize;
+                    if index >= container.slots.len() {
+                        container.slots.resize(
+                            index + 1,
+                            ItemStack::default(),
+                        );
+                    }
+                    container.slots[index] = stack;
+                    // only a real revision advances the counter
+                    if state_id != 0 {
+                        container.state_id = state_id;
+                    }
+                    let _ = ev_tx.send(Event::ContainerSlotChanged {
+                        window_id,
+                        slot,
+                        item: stack,
+                    });
+                }
             }
         }
         Packet::SetCenterChunk { .. } => {}
@@ -1675,13 +1825,18 @@ fn handle_packet(
             gamemode,
             ..
         } => {
-            {
+            let closed = {
                 let mut state = shared.state.write().unwrap();
                 state.dimension = dimension_name;
                 state.dimension_type = dimension_type;
                 state.gamemode = gamemode;
                 state.alive = true;
                 state.health = 20.0;
+                // any open container died with the previous world
+                state.container.take().map(|c| c.window_id)
+            };
+            if let Some(window_id) = closed {
+                let _ = ev_tx.send(Event::ContainerClosed { window_id });
             }
             shared.world.write().unwrap().clear();
             shared.entities.write().unwrap().clear();
@@ -1695,11 +1850,26 @@ fn handle_packet(
             let (pid, payload) = sb::pong(id);
             let _ = conn.write_packet(pid, &payload);
         }
+        Packet::CloseContainer(window_id) => {
+            // the server confirms our Close Container (or closes one itself);
+            // only retire the container we are actually tracking
+            let matches = {
+                let state = shared.state.read().unwrap();
+                state
+                    .container
+                    .as_ref()
+                    .map(|c| c.window_id == window_id)
+                    .unwrap_or(false)
+            };
+            if matches {
+                shared.state.write().unwrap().container = None;
+                let _ = ev_tx.send(Event::ContainerClosed { window_id });
+            }
+        }
         Packet::PluginMessage { .. }
         | Packet::BundleDelimiter
         | Packet::Acknowledgement(_)
         | Packet::ServerData { .. }
-        | Packet::CloseContainer(_)
         | Packet::KeepAlive(_)
         | Packet::Disconnect { .. }
         | Packet::EncryptionRequest { .. }
@@ -1769,5 +1939,282 @@ mod tests {
         assert_eq!(r.i8().unwrap(), 64);
         assert_eq!(r.u8().unwrap(), 0); // TAG_End
         assert!(build_creative_slot("not_a_real_item", 1).is_none());
+    }
+
+    /// A `Connection` wired to a real socket pair so `handle_packet` /
+    /// `handle_command` can be driven without a server.
+    fn socket_pair() -> (Connection, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conn = Connection::connect(addr, Duration::from_secs(2)).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        (conn, stream)
+    }
+
+    fn loop_state(shared: &Arc<BotShared>) -> LoopState {
+        LoopState {
+            goto: None,
+            input: Input::default(),
+            sprint: false,
+            sneak: false,
+            flying: shared.state.read().unwrap().flying,
+            sequence: 0,
+            last_move_sent: None,
+            ticks_since_send: 0,
+            digging: None,
+            task: None,
+            path: VecDeque::new(),
+            repath_in: 0,
+            attack_cd: 0,
+            stuck_anchor: Vec3::default(),
+            stuck_ticks: 0,
+            tick_events: false,
+            auto_respawn: false,
+            respawn_at: None,
+        }
+    }
+
+    #[test]
+    fn container_open_fill_and_close() {
+        let shared = BotShared::new(ProtocolVersion::V1_20_1);
+        let (tx, rx) = channel();
+        let (mut conn, _stream) = socket_pair();
+
+        handle_packet(
+            &shared,
+            Packet::OpenScreen {
+                window_id: 2,
+                menu_type: 0,
+                title: "container.chest".into(),
+            },
+            &mut conn,
+            &tx,
+        )
+        .unwrap();
+        {
+            let state = shared.state.read().unwrap();
+            let container = state.container.as_ref().expect("container open");
+            assert_eq!(container.window_id, 2);
+            assert_eq!(container.title, "chest");
+            assert!(container.slots.is_empty());
+        }
+        match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            Event::ContainerOpened { window_id, title, .. } => {
+                assert_eq!(window_id, 2);
+                assert_eq!(title, "chest");
+            }
+            other => panic!("expected ContainerOpened, got {other:?}"),
+        }
+
+        // full content arrives for that window
+        handle_packet(
+            &shared,
+            Packet::WindowItems {
+                window_id: 2,
+                state_id: 7,
+                slots: vec![(4, 1), (0, 0), (9, 3)],
+            },
+            &mut conn,
+            &tx,
+        )
+        .unwrap();
+        {
+            let state = shared.state.read().unwrap();
+            let container = state.container.as_ref().unwrap();
+            assert_eq!(container.state_id, 7);
+            assert_eq!(container.slots[0], ItemStack { item_id: 4, count: 1 });
+            assert_eq!(container.slots[2], ItemStack { item_id: 9, count: 3 });
+            assert_eq!(container.find(9), Some((2, ItemStack { item_id: 9, count: 3 })));
+            assert_eq!(container.count_of(4), 1);
+            assert_eq!(container.count_of(0), 0);
+        }
+        match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            Event::ContainerUpdated { window_id } => assert_eq!(window_id, 2),
+            other => panic!("expected ContainerUpdated, got {other:?}"),
+        }
+
+        // a single edit past the end grows the list
+        handle_packet(
+            &shared,
+            Packet::SetContainerSlot {
+                window_id: 2,
+                state_id: 8,
+                slot: 10,
+                item_id: 1,
+                count: 64,
+            },
+            &mut conn,
+            &tx,
+        )
+        .unwrap();
+        {
+            let state = shared.state.read().unwrap();
+            let container = state.container.as_ref().unwrap();
+            assert_eq!(container.slots.len(), 11);
+            assert_eq!(container.slots[10], ItemStack { item_id: 1, count: 64 });
+            assert_eq!(container.state_id, 8);
+        }
+        match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            Event::ContainerSlotChanged { window_id, slot, item } => {
+                assert_eq!(window_id, 2);
+                assert_eq!(slot, 10);
+                assert_eq!(item, ItemStack { item_id: 1, count: 64 });
+            }
+            other => panic!("expected ContainerSlotChanged, got {other:?}"),
+        }
+
+        // the server closes the window
+        handle_packet(&shared, Packet::CloseContainer(2), &mut conn, &tx).unwrap();
+        assert!(shared.state.read().unwrap().container.is_none());
+        match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            Event::ContainerClosed { window_id } => assert_eq!(window_id, 2),
+            other => panic!("expected ContainerClosed, got {other:?}"),
+        }
+
+        // closing an unrelated window is a no-op
+        handle_packet(&shared, Packet::CloseContainer(5), &mut conn, &tx).unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    }
+
+    #[test]
+    fn player_inventory_window_fills_inventory_and_hotbar() {
+        let shared = BotShared::new(ProtocolVersion::V1_20_1);
+        let (tx, _rx) = channel();
+        let (mut conn, _stream) = socket_pair();
+
+        let mut slots = vec![(0, 0); 46];
+        slots[5] = (301, 1); // boots
+        slots[36] = (99, 12); // hotbar slot 0
+        handle_packet(
+            &shared,
+            Packet::WindowItems {
+                window_id: 0,
+                state_id: 3,
+                slots,
+            },
+            &mut conn,
+            &tx,
+        )
+        .unwrap();
+        let state = shared.state.read().unwrap();
+        assert_eq!(state.inventory.len(), 46);
+        assert_eq!(state.inventory[5], ItemStack { item_id: 301, count: 1 });
+        assert_eq!(state.hotbar[0], ItemStack { item_id: 99, count: 12 });
+        assert_eq!(state.inventory[36], ItemStack { item_id: 99, count: 12 });
+    }
+
+    #[test]
+    fn click_container_command_sends_the_expected_bytes() {
+        let shared = BotShared::new(ProtocolVersion::V1_20_1);
+        let (tx, _rx) = channel();
+        let (mut conn, mut stream) = socket_pair();
+
+        // open + content so the command picks up state_id 7
+        handle_packet(
+            &shared,
+            Packet::OpenScreen {
+                window_id: 2,
+                menu_type: 0,
+                title: "container.chest".into(),
+            },
+            &mut conn,
+            &tx,
+        )
+        .unwrap();
+        handle_packet(
+            &shared,
+            Packet::WindowItems {
+                window_id: 2,
+                state_id: 7,
+                slots: vec![(0, 0); 27],
+            },
+            &mut conn,
+            &tx,
+        )
+        .unwrap();
+
+        let mut st = loop_state(&shared);
+        assert!(handle_command(
+            &shared,
+            &mut conn,
+            &mut st,
+            Command::ClickContainer {
+                window_id: 2,
+                slot: 10,
+                button: 1,
+                mode: ClickMode::QuickMove,
+            },
+            &tx,
+        ));
+
+        // decode the framed packet off the wire: VarInt length, VarInt id
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 256];
+        let (id, payload);
+        loop {
+            {
+                let mut r = menace_protocol::Reader::new(&buf);
+                if let Ok(len) = r.varint() {
+                    if let Ok(framed) = r.take(len as usize) {
+                        // `framed` is the packet id + payload
+                        let mut ir = menace_protocol::Reader::new(framed);
+                        let id_value = ir.varint().unwrap();
+                        let payload_value = ir.rest().to_vec();
+                        id = id_value;
+                        payload = payload_value;
+                        break;
+                    }
+                }
+            }
+            let n = stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .and_then(|_| std::io::Read::read(&mut stream, &mut chunk))
+                .unwrap();
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(id, menace_protocol::ids::serverbound::play::CLICK_CONTAINER);
+        let mut r = menace_protocol::Reader::new(&payload);
+        assert_eq!(r.varint().unwrap(), 7); // tracked state id
+        assert_eq!(r.i16().unwrap(), 10); // slot
+        assert_eq!(r.i8().unwrap(), 1); // button
+        assert_eq!(r.varint().unwrap(), 1); // QuickMove
+        assert_eq!(r.varint().unwrap(), 0); // no changed slots sent
+        assert!(!r.bool().unwrap()); // nothing on the cursor
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn close_container_command_closes_and_notifies() {
+        let shared = BotShared::new(ProtocolVersion::V1_20_1);
+        let (tx, rx) = channel();
+        let (mut conn, _stream) = socket_pair();
+
+        // nothing open: a no-op without an event
+        let mut st = loop_state(&shared);
+        assert!(handle_command(&shared, &mut conn, &mut st, Command::CloseContainer, &tx));
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+
+        handle_packet(
+            &shared,
+            Packet::OpenScreen {
+                window_id: 3,
+                menu_type: 2,
+                title: "container.furnace".into(),
+            },
+            &mut conn,
+            &tx,
+        )
+        .unwrap();
+        // drain the ContainerOpened that OpenScreen queued
+        match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            Event::ContainerOpened { window_id, .. } => assert_eq!(window_id, 3),
+            other => panic!("expected ContainerOpened, got {other:?}"),
+        }
+        assert!(handle_command(&shared, &mut conn, &mut st, Command::CloseContainer, &tx));
+        assert!(shared.state.read().unwrap().container.is_none());
+        match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            Event::ContainerClosed { window_id } => assert_eq!(window_id, 3),
+            other => panic!("expected ContainerClosed, got {other:?}"),
+        }
     }
 }

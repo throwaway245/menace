@@ -166,45 +166,69 @@ pub fn encode_state(
         .with("t", "state")
         .with("tick", tick as i64)
         .with("connected", connected)
-        .with("ping", latency as i64)
+        .with("ping", latency as i64);
+    let mut player_obj = Json::obj()
+        .with("pos", vec3_json(player.position))
+        .with("eye", vec3_json(player.eye()))
+        .with("task", player.task.clone())
+        .with("task_detail", player.task_detail.clone())
+        .with("notice", player.notice.clone())
+        .with("notice_seq", player.notice_seq as i64)
+        .with("yaw", player.yaw as f64)
+        .with("pitch", player.pitch as f64)
+        .with("on_ground", player.on_ground)
+        .with("health", player.health as f64)
+        .with("food", player.food as i64)
+        .with("gamemode", player.gamemode as i64)
+        .with("flying", player.flying)
+        .with("sneaking", player.sneaking)
+        .with("sprinting", player.sprinting)
+        .with("entity_id", player.entity_id as i64)
+        .with("held_slot", player.held_slot as i64)
+        .with("view_distance", player.view_distance as i64)
+        .with("dimension", player.dimension.clone())
+        .with("time", player.world_time)
         .with(
-            "player",
+            "hotbar",
+            Json::Array(
+                player
+                    .hotbar
+                    .iter()
+                    .map(|s| {
+                        Json::obj()
+                            .with("id", s.item_id as i64)
+                            .with("count", s.count as i64)
+                    })
+                    .collect(),
+            ),
+        );
+
+    // The container the player currently has open, if any. The page does not
+    // have to use it; library consumers can read the same data from the bot.
+    if let Some(container) = &player.container {
+        player_obj = player_obj.with(
+            "container",
             Json::obj()
-                .with("pos", vec3_json(player.position))
-                .with("eye", vec3_json(player.eye()))
-                .with("task", player.task.clone())
-                .with("task_detail", player.task_detail.clone())
-                .with("notice", player.notice.clone())
-                .with("notice_seq", player.notice_seq as i64)
-                .with("yaw", player.yaw as f64)
-                .with("pitch", player.pitch as f64)
-                .with("on_ground", player.on_ground)
-                .with("health", player.health as f64)
-                .with("food", player.food as i64)
-                .with("gamemode", player.gamemode as i64)
-                .with("flying", player.flying)
-                .with("sneaking", player.sneaking)
-                .with("sprinting", player.sprinting)
-                .with("entity_id", player.entity_id as i64)
-                .with("held_slot", player.held_slot as i64)
-                .with("view_distance", player.view_distance as i64)
-                .with("dimension", player.dimension.clone())
-                .with("time", player.world_time)
+                .with("window_id", container.window_id as i64)
+                .with("menu", container.menu_type as i64)
+                .with("title", container.title.clone())
                 .with(
-                    "hotbar",
+                    "slots",
                     Json::Array(
-                        player
-                            .hotbar
+                        container
+                            .slots
                             .iter()
-                            .map(|s| {
+                            .map(|stack| {
                                 Json::obj()
-                                    .with("id", s.item_id as i64)
-                                    .with("count", s.count as i64)
+                                    .with("id", stack.item_id as i64)
+                                    .with("count", stack.count as i64)
                             })
                             .collect(),
                     ),
                 ),
         );
+    }
+    root = root.with("player", player_obj);
 
     let mut list = Vec::new();
     for entity in entities.iter().take(entity_limit) {
@@ -295,6 +319,7 @@ pub fn encode_event(kind: &str, detail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use menace_bot::{Container, ItemStack};
 
     #[test]
     fn block_table_roundtrip_sizes() {
@@ -379,5 +404,35 @@ mod tests {
             parsed.path("entities.1.armor_ids.3").and_then(|v| v.as_i64()),
             Some(782)
         );
+    }
+
+    #[test]
+    fn state_json_includes_the_open_container() {
+        let mut player = PlayerState::default();
+        player.container = Some(Container {
+            window_id: 2,
+            menu_type: 0,
+            title: "chest".into(),
+            state_id: 7,
+            slots: vec![ItemStack { item_id: 5, count: 3 }, ItemStack::default()],
+        });
+        let json = encode_state(&player, &[], &[], 32, 1, 0, true);
+        let parsed = Json::parse(&json).expect("valid json");
+        assert_eq!(
+            parsed.path("player.container.title").and_then(|v| v.as_str()),
+            Some("chest")
+        );
+        assert_eq!(
+            parsed.path("player.container.slots.0.id").and_then(|v| v.as_i64()),
+            Some(5)
+        );
+        assert_eq!(
+            parsed.path("player.container.slots.0.count").and_then(|v| v.as_i64()),
+            Some(3)
+        );
+        // closed container: the key is absent
+        let closed = encode_state(&PlayerState::default(), &[], &[], 32, 1, 0, true);
+        let parsed = Json::parse(&closed).expect("valid json");
+        assert!(parsed.path("player.container").is_none());
     }
 }

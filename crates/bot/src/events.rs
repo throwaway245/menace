@@ -70,6 +70,40 @@ pub enum Task {
     Use { x: i32, y: i32, z: i32 },
 }
 
+/// How to press a slot in an open container (`Click Container` mode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClickMode {
+    /// Left/right click: pick the stack up or put it down (button 0/1).
+    Pickup,
+    /// Shift-click: quick-move the stack between the container and inventory.
+    QuickMove,
+    /// Number-key swap: `button` is the hotbar slot (0–8) to swap with.
+    Swap,
+    /// Middle click (creative): clone the stack.
+    Clone,
+    /// Drop the stack: button 0 = one item, 1 = the whole stack.
+    Throw,
+    /// Paint-distribute a cursor stack across slots.
+    QuickCraft,
+    /// Double click: gather matching items onto the cursor.
+    PickupAll,
+}
+
+impl ClickMode {
+    /// The protocol's mode number.
+    pub fn id(self) -> i32 {
+        match self {
+            ClickMode::Pickup => 0,
+            ClickMode::QuickMove => 1,
+            ClickMode::Swap => 2,
+            ClickMode::Clone => 3,
+            ClickMode::Throw => 4,
+            ClickMode::QuickCraft => 5,
+            ClickMode::PickupAll => 6,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Command {
     /// Start a click order (replaces any previous one).
@@ -104,6 +138,16 @@ pub enum Command {
     /// Creative-mode inventory write: hotbar slots 0..8.
     CreativeSlot { slot: i8, item: String, count: i8 },
     SetHeldSlot(i8),
+    /// Press a slot in an open container (`Click Container`).  `button` and
+    /// `mode` behave like the vanilla client's click: see [`ClickMode`].
+    ClickContainer {
+        window_id: u8,
+        slot: i16,
+        button: i8,
+        mode: ClickMode,
+    },
+    /// Close the container that is open, if any.
+    CloseContainer,
     /// Send an arbitrary packet (id + payload) — escape hatch for experiments.
     Raw { id: i32, payload: Vec<u8> },
     Disconnect,
@@ -142,6 +186,20 @@ pub enum Event {
     ChunkUnloaded { x: i32, z: i32 },
     BlockChanged(BlockChange),
     HotbarChanged { slot: i8, item: ItemStack },
+    /// A container window opened (`Open Screen`).  The slots fill in with the
+    /// next `ContainerUpdated` / `ContainerSlotChanged` events, and stay
+    /// readable as [`crate::state::PlayerState::container`].
+    ContainerOpened {
+        window_id: u8,
+        menu_type: i32,
+        title: String,
+    },
+    /// The server sent the full content of an open container.
+    ContainerUpdated { window_id: u8 },
+    /// One slot of an open container changed.
+    ContainerSlotChanged { window_id: u8, slot: i16, item: ItemStack },
+    /// A container window closed (we asked, or the server told us to).
+    ContainerClosed { window_id: u8 },
     WorldTime { age: i64, time: i64 },
     /// A packet we parsed but do not act on; handy while developing.
     Tick { tick: u64 },

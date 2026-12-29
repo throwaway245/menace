@@ -5,6 +5,30 @@ All notable changes to Menace are documented here.  The project follows
 
 ## [Unreleased]
 
+### Added
+
+- **Containers and inventories.** The bot now tracks the full player
+  inventory (window 0: crafting grid, armor, main inventory, hotbar, off-hand)
+  and every container it opens (chest, furnace, crafting table…):
+  - `PlayerState.inventory` (46 slots in the server's numbering) and
+    `PlayerState.container` (`Container` with window id, menu, title, state id
+    and slots);
+  - events `ContainerOpened`, `ContainerUpdated`, `ContainerSlotChanged`,
+    `ContainerClosed`;
+  - commands `bot.click_container(window_id, slot, button, ClickMode)` —
+    vanilla-click semantics (`Pickup`, `QuickMove` for shift-clicking across
+    the window, `Swap`, `Clone`, `Throw`, `QuickCraft`, `PickupAll`) — and
+    `bot.close_container()`;
+  - the gateway reports the open container in the `/state` JSON
+    (`player.container`).
+- **Sneaking no longer walks off edges** (vanilla `maybeBackOffFromEdge`):
+  while sneaking on the ground each axis of the move shrinks until its
+  footprint still has ground within 0.6 below the feet, so a sneaking player
+  stops at ledges and cannot sneak-step onto higher blocks.
+- `menace-protocol`: `serverbound::click_container`, `serverbound::close_container`,
+  `serverbound::slot_bytes`; `Packet::WindowItems` now carries the server's
+  `state_id` (needed by `Click Container`).
+
 ### Fixed
 
 - **Mobs were never sent to the client on the test server.** Paper skips

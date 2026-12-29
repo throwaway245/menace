@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use menace_bot::{Auth, Bot, BotConfig, Event, Face, Input, ProtocolVersion};
+use menace_bot::{Auth, Bot, BotConfig, ClickMode, Event, Face, Input, ProtocolVersion};
 
 const DEFAULT_PORT: u16 = 8080;
 
@@ -332,6 +332,9 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("look <yaw> <pitch>");
                 println!("input <w|a|s|d> [stop]");
                 println!("jump | respawn | status | stop");
+                println!("container       show the open container / your inventory");
+                println!("click <slot> [left|right|shift|drop|dropall]");
+                println!("close           close the open container");
             }
             "say" => bot.say(args.join(" ")),
             "goto" => match (number(0), number(1)) {
@@ -375,6 +378,50 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
             }
             "jump" => bot.jump(),
             "respawn" => bot.respawn(),
+            "container" => {
+                if let Some(container) = bot.container() {
+                    println!(
+                        "{} (window {}, {} slots)",
+                        container.title,
+                        container.window_id,
+                        container.slots.len()
+                    );
+                    for (i, stack) in container.slots.iter().enumerate() {
+                        if !stack.is_empty() {
+                            println!("  {i:>2}: item {} x{}", stack.item_id, stack.count);
+                        }
+                    }
+                } else {
+                    println!("no container open (right-click one: order a Task::Use first)");
+                    for (i, stack) in bot.inventory().iter().enumerate() {
+                        if !stack.is_empty() {
+                            println!("  inv {i:>2}: item {} x{}", stack.item_id, stack.count);
+                        }
+                    }
+                }
+            }
+            "click" => {
+                let slot: i16 = match args.first().and_then(|s| s.parse().ok()) {
+                    Some(slot) => slot,
+                    None => {
+                        println!("usage: click <slot> [left|right|shift|drop|dropall]");
+                        continue;
+                    }
+                };
+                let (window_id, button, mode) = match args.get(1).copied().unwrap_or("left") {
+                    "right" => (0, 1, ClickMode::Pickup),
+                    "shift" => (0, 0, ClickMode::QuickMove),
+                    "drop" => (0, 0, ClickMode::Throw),
+                    "dropall" => (0, 1, ClickMode::Throw),
+                    _ => (0, 0, ClickMode::Pickup),
+                };
+                let window_id = match bot.container() {
+                    Some(container) => container.window_id,
+                    None => window_id,
+                };
+                bot.click_container(window_id, slot, button, mode);
+            }
+            "close" => bot.close_container(),
             "status" => {
                 let state = bot.state();
                 println!(
