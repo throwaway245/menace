@@ -50,6 +50,15 @@ pub fn encryption_response(encrypted_secret: &[u8], encrypted_token: &[u8]) -> B
     finish(w, serverbound::login::ENCRYPTION_RESPONSE)
 }
 
+/// `Resource Pack` answer.  Result codes are the documented ones; menace
+/// always sends `DECLINED` right away (download the pack yourself in the real
+/// launcher if you want it).
+pub fn resource_pack_response(uuid: u128, result: i32) -> Built {
+    let mut w = Writer::new();
+    w.u128(uuid).varint(result);
+    finish(w, serverbound::play::RESOURCE_PACK)
+}
+
 pub fn login_plugin_response(message_id: i32, data: Option<&[u8]>) -> Built {
     let mut w = Writer::new();
     w.varint(message_id);

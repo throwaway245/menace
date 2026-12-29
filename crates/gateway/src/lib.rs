@@ -486,6 +486,32 @@ fn handle_client_message(bot: &Arc<Bot>, text: &str) {
                 bot.attack(id as i32);
             }
         }
+        // right-click with the held item in air — e.g. Hypixel's game-menu
+        // compass
+        "use" => {
+            let hand = if int("hand").unwrap_or(0) == 1 {
+                menace_bot::Hand::Off
+            } else {
+                menace_bot::Hand::Main
+            };
+            bot.use_item(hand);
+        }
+        // click a slot in an open container (game menu, chest, ...)
+        "click" => {
+            let window = int("window_id").unwrap_or(-1);
+            let slot = int("slot").unwrap_or(-1);
+            let button = int("button").unwrap_or(0) as i8;
+            let mode = match json.get("mode").and_then(|v| v.as_str()).unwrap_or("pickup") {
+                "quick_move" => menace_bot::ClickMode::QuickMove,
+                "swap" => menace_bot::ClickMode::Swap,
+                "clone" => menace_bot::ClickMode::Clone,
+                "throw" => menace_bot::ClickMode::Throw,
+                _ => menace_bot::ClickMode::Pickup,
+            };
+            if window >= 0 && slot >= 0 {
+                bot.click_container(window as u8, slot as i16, button, mode);
+            }
+        }
         "use_entity" => {
             if let Some(id) = int("id") {
                 let hand = if int("hand").unwrap_or(0) == 1 {

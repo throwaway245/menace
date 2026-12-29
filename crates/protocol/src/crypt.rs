@@ -21,15 +21,18 @@ use crate::buf::{ProtoError, Result};
 /// AES-128 in CFB8 mode, implemented directly on top of the AES block cipher.
 ///
 /// CFB8 feeds the cipher one byte at a time: the top byte of `AES(register)` is
-/// the keystream byte, and the ciphertext byte is shifted into the register.
-/// Encryption and decryption are the same operation on the *stream* (the
-/// register always shifts in ciphertext), which is why one struct serves both
-/// directions — each direction just needs its own register.
+/// the keystream byte, and the ciphertext byte is shifted into the register
+/// *before* the next byte is processed — so every byte needs a fresh
+/// `AES(register)`.  (A naive variant that caches a 16-byte keystream block and
+/// refills every 16 bytes produces a stream no real server can read.)
+///
+/// One `Cfb8` instance is one *direction*.  Encryption and decryption are the
+/// same operation on the stream (the register always shifts in ciphertext), but
+/// the outgoing and incoming streams evolve independently — callers must keep
+/// two instances, exactly like the vanilla client and server do.
 pub struct Cfb8 {
     cipher: aes::Aes128,
     register: [u8; 16],
-    keystream: [u8; 16],
-    keystream_pos: usize,
 }
 
 impl Cfb8 {
@@ -37,17 +40,14 @@ impl Cfb8 {
         Cfb8 {
             cipher: aes::Aes128::new(secret.into()),
             register: *secret, // the IV is the shared secret itself
-            keystream: [0; 16],
-            keystream_pos: 16, // force a refill on first byte
         }
     }
 
     #[inline]
-    fn refill(&mut self) {
+    fn keystream_top(&mut self) -> u8 {
         let mut block = self.register.into();
         self.cipher.encrypt_block(&mut block);
-        self.keystream.copy_from_slice(&block);
-        self.keystream_pos = 0;
+        block[0]
     }
 
     #[inline]
@@ -59,26 +59,18 @@ impl Cfb8 {
     /// Encrypt in place: plaintext in, ciphertext out.
     pub fn encrypt(&mut self, data: &mut [u8]) {
         for byte in data.iter_mut() {
-            if self.keystream_pos >= 16 {
-                self.refill();
-            }
-            let ks = self.keystream[self.keystream_pos];
-            self.keystream_pos += 1;
+            let ks = self.keystream_top();
             let cipher_byte = *byte ^ ks;
-            *byte = cipher_byte;
             // the register always shifts in *ciphertext*
             self.shift_in(cipher_byte);
+            *byte = cipher_byte;
         }
     }
 
     /// Decrypt in place: ciphertext in, plaintext out.
     pub fn decrypt(&mut self, data: &mut [u8]) {
         for byte in data.iter_mut() {
-            if self.keystream_pos >= 16 {
-                self.refill();
-            }
-            let ks = self.keystream[self.keystream_pos];
-            self.keystream_pos += 1;
+            let ks = self.keystream_top();
             let cipher_byte = *byte;
             *byte = cipher_byte ^ ks;
             self.shift_in(cipher_byte);
@@ -218,6 +210,37 @@ impl rsa::rand_core::CryptoRng for OsRng {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cross-checked against Python `cryptography` CFB8 (the reference every
+    /// real server implements).  Guards against the 16-byte keystream-cache
+    /// bug this module once had.
+    #[test]
+    fn cfb8_matches_reference_vector() {
+        let key: [u8; 16] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ];
+        let pt: [u8; 48] = [
+            0x0b, 0x30, 0x55, 0x7a, 0x9f, 0xc4, 0xe9, 0x0e, 0x33, 0x58, 0x7d, 0xa2, 0xc7, 0xec,
+            0x11, 0x36, 0x5b, 0x80, 0xa5, 0xca, 0xef, 0x14, 0x39, 0x5e, 0x83, 0xa8, 0xcd, 0xf2,
+            0x17, 0x3c, 0x61, 0x86, 0xab, 0xd0, 0xf5, 0x1a, 0x3f, 0x64, 0x89, 0xae, 0xd3, 0xf8,
+            0x1d, 0x42, 0x67, 0x8c, 0xb1, 0xd6,
+        ];
+        let ct: [u8; 48] = [
+            0x01, 0xf4, 0x0b, 0x30, 0x60, 0x57, 0x10, 0xa5, 0xc3, 0xb5, 0x2f, 0xa2, 0x7b, 0x14,
+            0x7d, 0x53, 0xdb, 0xbc, 0x22, 0xd7, 0x9d, 0x8a, 0x13, 0x99, 0x58, 0xb7, 0xf2, 0x6e,
+            0xe8, 0xb7, 0x36, 0x59, 0x2f, 0x04, 0xc4, 0x3c, 0x5c, 0x29, 0x74, 0x2d, 0xf6, 0x06,
+            0x5a, 0x73, 0xd2, 0x1f, 0x3f, 0x79,
+        ];
+        let mut e = Cfb8::new(&key);
+        let mut data = pt;
+        e.encrypt(&mut data);
+        assert_eq!(data, ct, "encrypt does not match the CFB8 reference vector");
+        let mut d = Cfb8::new(&key);
+        let mut back = ct;
+        d.decrypt(&mut back);
+        assert_eq!(back, pt, "decrypt does not match the CFB8 reference vector");
+    }
 
     #[test]
     fn cfb8_roundtrip() {

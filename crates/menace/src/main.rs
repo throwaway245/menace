@@ -21,6 +21,17 @@ struct Options {
     online: bool,
     client_id: Option<String>,
     view_distance: Option<i8>,
+    /// Clear the saved Microsoft session and exit.
+    logout: bool,
+    /// Ignore any saved session and run the device-code flow again.
+    fresh_signin: bool,
+    /// Command (without the leading slash) to run once the world is joined,
+    /// e.g. `--join "play arcade_dropper"` on a lobby server.
+    join: Option<String>,
+    /// Seconds to wait before the join command is sent.
+    join_delay: u64,
+    /// Seconds to wait for the server's Join Game after login succeeds.
+    join_timeout: u64,
 }
 
 impl Default for Options {
@@ -33,6 +44,11 @@ impl Default for Options {
             online: false,
             client_id: None,
             view_distance: None,
+            logout: false,
+            fresh_signin: false,
+            join: None,
+            join_delay: 5,
+            join_timeout: 20,
         }
     }
 }
@@ -49,9 +65,17 @@ OPTIONS:
     -s, --server <HOST:PORT>   server to join            [default: 127.0.0.1:25565]
     -u, --username <NAME>      account name              [default: Menace]
     -p, --port <PORT>          browser UI port           [default: {port}]
-        --online               use a Microsoft account (device code sign-in)
+        --online               use a Microsoft account (device code sign-in,
+                               remembered for later runs)
+        --fresh-signin         ignore the saved session and sign in again
+        --logout               forget the saved session and exit
         --client-id <ID>       Entra ID (Azure AD) app client ID for --online
-                               (or set the MENACE_CLIENT_ID environment variable)
+                               (or set MENACE_CLIENT_ID, or put {{\"client_id\":
+                               \"...\"}} in ~/.config/menace/config.json)
+        --join <COMMAND>       run this server command after joining, e.g.
+                               --join \"play arcade_dropper\" (no leading slash)
+        --join-delay <SECS>    delay before --join is sent   [default: 5]
+        --join-timeout <SECS>  wait for the server's Join Game [default: 20]
         --view-distance <N>    request a smaller view distance
         --headless             no browser UI, run a REPL on stdin
     -h, --help                 print this help
@@ -61,6 +85,7 @@ EXAMPLES:
     menace --server play.example.net:25565 --username Steve
     menace --headless --server 127.0.0.1:25565
     menace --online --client-id 9ea3e... --server play.example.net:25565
+    menace --online --server hypixel.net --join \"play arcade_dropper\"
 
 The browser UI is served on http://localhost:<PORT>/ — click to capture the
 mouse and play.  While it runs the process also exposes a JSON status endpoint
@@ -97,6 +122,19 @@ fn parse_args() -> Result<Options, String> {
             }
             "--online" => options.online = true,
             "--client-id" => options.client_id = Some(value("--client-id")?),
+            "--logout" => options.logout = true,
+            "--fresh-signin" => options.fresh_signin = true,
+            "--join" => options.join = Some(value("--join")?),
+            "--join-delay" => {
+                options.join_delay = value("--join-delay")?
+                    .parse()
+                    .map_err(|_| "--join-delay must be a number of seconds".to_string())?
+            }
+            "--join-timeout" => {
+                options.join_timeout = value("--join-timeout")?
+                    .parse()
+                    .map_err(|_| "--join-timeout must be a number of seconds".to_string())?
+            }
             "--headless" => options.headless = true,
             "--protocol" => {
                 // only 1.20.1 is spoken today; accept the number for clarity
@@ -138,8 +176,58 @@ fn main() {
     }
 }
 
+/// Where the optional config file lives (`$MENACE_CONFIG_FILE` or
+/// `$XDG_CONFIG_HOME/menace/config.json`, else `$HOME/.config/menace/config.json`).
+fn config_path() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("MENACE_CONFIG_FILE") {
+        return Some(std::path::PathBuf::from(p));
+    }
+    let base = match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::PathBuf::from(std::env::var_os("HOME")?).join(".config"),
+    };
+    Some(base.join("menace").join("config.json"))
+}
+
+/// Client id resolution order: `--client-id`, `MENACE_CLIENT_ID`, then the
+/// `client_id` field of the config file.
+fn resolve_client_id(flag: &Option<String>) -> Result<String, String> {
+    if let Some(id) = flag {
+        return Ok(id.clone());
+    }
+    if let Ok(id) = std::env::var("MENACE_CLIENT_ID") {
+        if !id.is_empty() {
+            return Ok(id);
+        }
+    }
+    if let Some(path) = config_path() {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(json) = menace_json::Json::parse(&text) {
+                if let Some(id) = json.get("client_id").and_then(menace_json::Json::as_str) {
+                    if !id.is_empty() {
+                        return Ok(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Err(client_id_help())
+}
+
 fn run(options: Options) -> Result<(), String> {
     println!("menace {} — Minecraft Java Edition client", env!("CARGO_PKG_VERSION"));
+
+    if options.logout {
+        let path = menace_auth::default_session_path()
+            .ok_or_else(|| "no session file location available (set HOME)".to_string())?;
+        if menace_auth::logout(&path) {
+            println!("  forgot saved Microsoft session at {}", path.display());
+        } else {
+            println!("  no saved Microsoft session at {}", path.display());
+        }
+        return Ok(());
+    }
+
     println!("  server   {}", options.server);
 
     // Resolve the Microsoft account up front — there is no point connecting
@@ -148,15 +236,18 @@ fn run(options: Options) -> Result<(), String> {
     let mut auth = Auth::Offline;
     let mut username = options.username.clone().unwrap_or_else(|| "Menace".into());
     if options.online {
-        let client_id = options
-            .client_id
-            .clone()
-            .or_else(|| std::env::var("MENACE_CLIENT_ID").ok().filter(|s| !s.is_empty()))
-            .ok_or_else(|| client_id_help())?;
+        let client_id = resolve_client_id(&options.client_id)?;
+        let session_path = menace_auth::default_session_path()
+            .ok_or_else(|| "no session file location available (set HOME)".to_string())?;
+        if options.fresh_signin {
+            let _ = menace_auth::logout(&session_path);
+        }
         let started = std::time::Instant::now();
         let mut polls = 0usize;
-        let account = menace_auth::authenticate(
+        let had_session = menace_auth::load_session(&session_path).ok().flatten().is_some();
+        let account = menace_auth::ensure_account(
             &client_id,
+            &session_path,
             |dc| {
                 println!("Microsoft login — sign in in your browser:");
                 println!("  1. open {}", dc.verification_uri);
@@ -173,6 +264,14 @@ fn run(options: Options) -> Result<(), String> {
             },
         )
         .map_err(|e| format!("Microsoft sign-in failed: {e}"))?;
+        println!(
+            "  session  {} (saved for next time)",
+            if had_session { "renewed" } else { "new" }
+        );
+        println!(
+            "  auth     Microsoft{}",
+            if had_session { " (saved session renewed)" } else { " (device code, remembered)" }
+        );
 
         if let Some(flag) = &options.username {
             if flag != &account.username {
@@ -191,15 +290,13 @@ fn run(options: Options) -> Result<(), String> {
     }
 
     println!("  username {username}");
-    if options.online {
-        println!("  auth     Microsoft (device code)");
-    }
 
     let mut config = BotConfig {
         address: options.server.clone(),
         username,
         protocol: ProtocolVersion::V1_20_1,
         auth,
+        join_timeout: Duration::from_secs(options.join_timeout),
         ..Default::default()
     };
     if let Some(distance) = options.view_distance {
@@ -216,6 +313,18 @@ fn run(options: Options) -> Result<(), String> {
         state.gamemode,
         bot.world().chunk_count()
     );
+
+    // Optional auto-join: e.g. `--join "play arcade_dropper"` a few seconds
+    // after landing in a lobby.
+    if let Some(command) = options.join.clone() {
+        let bot2 = Arc::clone(&bot);
+        let delay = options.join_delay;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(delay));
+            println!("[join] running /{command}");
+            bot2.perform(command);
+        });
+    }
 
     if options.headless {
         return repl(bot);

@@ -27,6 +27,9 @@ use menace_protocol::conn::Connection;
 use menace_protocol::packets::{play_packet, Packet, StatusResponse};
 use menace_protocol::serverbound as sb;
 use menace_protocol::ProtocolVersion;
+
+/// `Resource Pack` answer: the pack is not wanted.
+const RESOURCE_PACK_DECLINED: i32 = 1;
 use menace_world::{Registries, World};
 
 use crate::events::{BlockChange, ClickMode, Command, Event, Face, Hand, Task};
@@ -62,6 +65,10 @@ pub struct BotConfig {
     /// Send `Client Command: Perform Respawn` a second after dying.
     pub auto_respawn: bool,
     pub connect_timeout: Duration,
+    /// How long to wait for the server's `Join Game` after `Login Success`.
+    /// Raise it for slow lobby servers (Hypixel can take a while), lower it
+    /// for tests.  Default 20 s.
+    pub join_timeout: Duration,
     /// stop the loop when the server kicks/errors us
     pub exit_on_disconnect: bool,
     /// Emit [`Event::Tick`] every 1/20 s.  Off by default: the tick stream is
@@ -79,6 +86,7 @@ impl Default for BotConfig {
             auth: Auth::Offline,
             auto_respawn: true,
             connect_timeout: Duration::from_secs(10),
+            join_timeout: Duration::from_secs(20),
             exit_on_disconnect: false,
             tick_events: false,
         }
@@ -316,13 +324,18 @@ impl Bot {
         let (ev_tx, ev_rx) = channel();
 
         // ---- play state: wait for Join Game so the caller gets a usable bot
-        let deadline = Instant::now() + Duration::from_secs(20);
+        // Short read slices so the join deadline is enforced even when the
+        // server goes silent: read_packet only returns (or errors) on a read
+        // event, so a 20 s timeout would stall past the deadline.
+        conn.set_read_timeout(Some(Duration::from_millis(250)))?;
+        let deadline = Instant::now() + config.join_timeout;
         loop {
             if Instant::now() > deadline {
                 return Err(BotError::Protocol("timed out waiting for Join Game".into()));
             }
             let body = match conn.read_packet() {
                 Ok(b) => b,
+                Err(e) if e.0 == "read timed out" => continue,
                 Err(e) => return Err(BotError::Io(format!("during join: {}", e.0))),
             };
             let mut r = menace_protocol::Reader::new(&body);
@@ -502,6 +515,12 @@ impl Bot {
 
     pub fn swing(&self) {
         self.send(Command::Swing(Hand::Main));
+    }
+
+    /// "Use" the held item (right-click in the air) — opens server GUIs like
+    /// Hypixel's game-menu compass.
+    pub fn use_item(&self, hand: Hand) {
+        self.send(Command::UseItem(hand));
     }
 
     pub fn jump(&self) {
@@ -1876,6 +1895,13 @@ fn handle_packet(
                 shared.state.write().unwrap().container = None;
                 let _ = ev_tx.send(Event::ContainerClosed { window_id });
             }
+        }
+        Packet::ResourcePack { uuid, .. } => {
+            // Answer immediately with "declined" so servers that wait for the
+            // response (vanilla keeps the pack pending otherwise) are not
+            // stalled.  Lobby servers work fine without their resource pack.
+            let (id, payload) = sb::resource_pack_response(uuid, RESOURCE_PACK_DECLINED);
+            let _ = conn.write_packet(id, &payload);
         }
         Packet::PluginMessage { .. }
         | Packet::BundleDelimiter

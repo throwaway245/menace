@@ -127,13 +127,29 @@ App registration (about 5 minutes):
 5. Apps created **after May 2023** must request Minecraft API approval via
    https://aka.ms/mce-reviewappid and wait for Mojang's review before the Minecraft API
    will work.
-6. Copy the app's **Application (client) ID** and pass it as `--client-id` or
-   `MENACE_CLIENT_ID`.
+6. Copy the app's **Application (client) ID** and pass it as `--client-id`,
+   `MENACE_CLIENT_ID`, or put `{"client_id": "<ID>"}` in
+   `~/.config/menace/config.json`.
 
 The full sign-in chain and the exact wire format are documented in
-`docs/protocol.md` and `docs/architecture.md`. Tokens are never written to disk —
-they live in the `Auth::Microsoft` config and the session-join POST happens inside
-the Encryption Request handler.
+`docs/protocol.md`, `docs/architecture.md` and `docs/auth.md`.
+
+**Sign in once, then stay signed in:** the refresh token is saved to
+`~/.cache/menace/session.json` (mode 0600) and later runs renew the session
+silently — no browser round trip. `--fresh-signin` forces a new device-code
+sign-in; `--logout` deletes the saved session.
+
+**Playing on lobby servers (Hypixel & friends):** join with
+`menace --online --server hypixel.net`, open the browser UI, and either type
+commands (`T`, e.g. `/play arcade_dropper`) or select the compass slot and
+press `H` to open the game menu — it appears as a clickable container panel,
+so minigames can be joined without leaving the browser. Or automate the first
+command with `--join "play arcade_dropper"`. The full walkthrough lives in
+`docs/auth.md`.
+
+**Tokens on disk:** only the refresh token is persisted (the session file
+above); the short-lived access token stays in memory and the session-join
+POST happens inside the Encryption Request handler.
 
 Headless (no browser, REPL on stdin):
 

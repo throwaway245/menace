@@ -212,6 +212,12 @@ pub enum Packet {
         channel: String,
         data: Vec<u8>,
     },
+    /// `Resource Pack` (play state).  The bot answers this with a decline so
+    /// servers that require an answer don't stall waiting for one.
+    ResourcePack {
+        uuid: u128,
+        url: String,
+    },
 
     // ---- play
     Disconnect { reason: ChatMessage },
@@ -367,6 +373,7 @@ impl Packet {
             Packet::LoginSuccess { .. } => "LoginSuccess",
             Packet::SetCompression { .. } => "SetCompression",
             Packet::LoginPluginRequest { .. } => "LoginPluginRequest",
+            Packet::ResourcePack { .. } => "ResourcePack",
             Packet::Disconnect { .. } => "Disconnect",
             Packet::JoinGame(_) => "JoinGame",
             Packet::ChunkData(_) => "ChunkData",
@@ -792,6 +799,13 @@ pub fn play_packet(id: i32, data: &[u8], section_count: usize) -> Result<Packet>
             Packet::ServerData { motd }
         }
         clientbound::play::ACKNOWLEDGE_BLOCK_CHANGE => Packet::Acknowledgement(r.varint()?),
+        clientbound::play::RESOURCE_PACK => {
+            let uuid = r.u128()?;
+            let url = r.string()?;
+            // hash: string; forced: bool; prompt: optional chat — all skipped;
+            // we decline immediately either way
+            Packet::ResourcePack { uuid, url }
+        }
         other => Packet::Unknown {
             id: other,
             data: data.to_vec(),

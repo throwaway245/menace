@@ -5,6 +5,47 @@ All notable changes to Menace are documented here.  The project follows
 
 ## [Unreleased]
 
+### Added
+
+- **Sign in once, stay signed in (Microsoft online mode).** `--online` now
+  saves the account's refresh token to `~/.cache/menace/session.json`
+  (mode 0600) and renews the session silently on later runs — the
+  device-code browser dance happens once per machine, not per launch.
+  `--logout` forgets the saved session, `--fresh-signin` forces a new one,
+  and the app client id can live in `~/.config/menace/config.json` instead
+  of a flag/env var.
+- **Lobby-server quality of life (Hypixel & friends):**
+  - `--join "<command>"` runs a server command (e.g. `play arcade_dropper`)
+    shortly after joining, `--join-delay`/`--join-timeout` control the
+    timing (the Join Game wait is now configurable in `BotConfig` too);
+  - the browser can now use the held item in the air (`H` key, or the new
+    `use` gateway command) — that is what opens Hypixel's game-menu compass —
+    and open containers render as a panel whose slots send real vanilla
+    container clicks (new `click` gateway command), so minigames can be
+    joined without leaving the browser;
+  - `Resource Pack` is answered with an immediate decline instead of being
+    ignored, so servers that wait for the response are not stalled.
+- `tools/e2e/fake_mc_server.py` + `tools/e2e/online_login_check.py`: the
+  online-mode login crypto is exercised end to end against an independent
+  implementation (Python `cryptography`) — RSA-2048 decrypt of the shared
+  secret and verify token, AES-CFB8 in both directions, and the client
+  parsing the encrypted Login Success.
+- Unit tests for the session store (round trip, 0600 permissions,
+  incomplete files), the refresh-token request body, and Microsoft
+  token-body parsing.
+
+### Fixed
+
+- **The online-mode stream cipher was broken.** `Cfb8` cached a 16-byte
+  keystream block and refilled it every 16 bytes, but standard CFB8 derives
+  the keystream from `AES(register)` for *every single byte* — real servers
+  could not decrypt anything menace sent (and vice versa).  It now matches
+  a Python-`cryptography` reference vector (unit-tested), and the TCP
+  connection keeps a separate cipher instance per direction (a shared
+  register corrupts the stream as soon as reads and writes interleave).
+  The Join Game wait also enforces its deadline now: it reads in 250 ms
+  slices instead of blocking for the full socket timeout.
+
 ### Performance
 
 - **Web viewer FPS (browser + software WebGL alike):**

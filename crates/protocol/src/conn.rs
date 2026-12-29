@@ -28,7 +28,10 @@ pub struct Connection {
     /// decrypted bytes that have been read from the socket but not consumed
     pending: Vec<u8>,
     compression_threshold: Option<usize>,
-    cipher: Option<Cfb8>,
+    /// CFB8 direction ciphers.  The outgoing and incoming streams evolve
+    /// independently, so each side gets its own register.
+    cipher_tx: Option<Cfb8>,
+    cipher_rx: Option<Cfb8>,
     pub bytes_read: u64,
     pub bytes_written: u64,
 }
@@ -43,7 +46,8 @@ impl Connection {
             stream,
             pending: Vec::with_capacity(8192),
             compression_threshold: None,
-            cipher: None,
+            cipher_tx: None,
+            cipher_rx: None,
             bytes_read: 0,
             bytes_written: 0,
         })
@@ -71,11 +75,12 @@ impl Connection {
     }
 
     pub fn enable_encryption(&mut self, secret: &[u8; 16]) {
-        self.cipher = Some(Cfb8::new(secret));
+        self.cipher_tx = Some(Cfb8::new(secret));
+        self.cipher_rx = Some(Cfb8::new(secret));
     }
 
     pub fn is_encrypted(&self) -> bool {
-        self.cipher.is_some()
+        self.cipher_rx.is_some()
     }
 
     pub fn shutdown(&self) {
@@ -104,7 +109,7 @@ impl Connection {
             }
             self.bytes_read += n as u64;
             let mut chunk = tmp[..n].to_vec();
-            if let Some(cipher) = self.cipher.as_mut() {
+            if let Some(cipher) = self.cipher_rx.as_mut() {
                 cipher.decrypt(&mut chunk);
             }
             self.pending.extend_from_slice(&chunk);
@@ -190,7 +195,7 @@ impl Connection {
             }
         }
         let mut out = frame.into_inner();
-        if let Some(cipher) = self.cipher.as_mut() {
+        if let Some(cipher) = self.cipher_tx.as_mut() {
             cipher.encrypt(&mut out);
         }
         let mut written = 0;
