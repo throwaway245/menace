@@ -107,6 +107,29 @@ impl Section {
         self.palette.get(idx).copied().unwrap_or(0)
     }
 
+    /// This section's palette indices re-packed into u32 words (no
+    /// straddling) for the gateway's wire format, together with the packing
+    /// width to announce (0 when uniform, else this section's own 4..=16).
+    /// The browser decodes straight from these bits, so no per-cell palette
+    /// round-trip is needed on the way out.
+    pub fn pack_words_u32(&self) -> (u8, Vec<u32>) {
+        if self.bits == 0 {
+            return (0, Vec::new());
+        }
+        let bits = self.bits as usize;
+        let per_word = 32 / bits;
+        let per_long = 64 / bits;
+        let words = SECTION_VOLUME.div_ceil(per_word);
+        let mut out = vec![0u32; words];
+        let mask = (1u64 << bits) - 1;
+        for index in 0..SECTION_VOLUME {
+            let long = self.data[index / per_long];
+            let value = ((long >> ((index % per_long) * bits)) & mask) as u32;
+            out[index / per_word] |= value << ((index % per_word) * bits);
+        }
+        (self.bits, out)
+    }
+
     /// Mutable access: writes the value through, keeping the palette and the
     /// non-air count consistent.
     pub fn set(&mut self, x: usize, y: usize, z: usize, value: u16) {
