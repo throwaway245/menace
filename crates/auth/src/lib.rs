@@ -201,6 +201,62 @@ pub struct DeviceCode {
     pub interval: u64,
 }
 
+/// Parse a Microsoft token-endpoint success body: the access token plus the
+/// refresh token when the grant issued one (`offline_access` scope).
+fn parse_ms_token_body(text: &str) -> Result<(String, Option<String>)> {
+    let json = Json::parse(text)?;
+    let access_token = json
+        .get("access_token")
+        .and_then(Json::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| AuthError::new("token response missing access_token"))?;
+    let refresh_token = json
+        .get("refresh_token")
+        .and_then(Json::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok((access_token, refresh_token))
+}
+
+/// Build the body for a refresh-token grant (unit-tested).
+fn refresh_request_body(client_id: &str, refresh_token: &str) -> String {
+    form_encode(&[
+        ("client_id", client_id),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+    ])
+}
+
+/// Trade a Microsoft refresh token for a fresh Microsoft token, then walk the
+/// usual chain (Xbox Live → XSTS → Minecraft → profile).  This is how a saved
+/// sign-in is renewed without any browser round trip.
+pub fn refresh(client_id: &str, refresh_token: &str) -> Result<Account> {
+    let (status, text) = post_form(TOKEN_URL, &refresh_request_body(client_id, refresh_token))?;
+    if status != 200 {
+        // The refresh token may be revoked or expired — surface it clearly so
+        // ensure_account can fall back to a fresh device-code sign-in.
+        let err = Json::parse(&text)
+            .ok()
+            .and_then(|j| j.get("error").and_then(Json::as_str).map(str::to_string))
+            .unwrap_or_default();
+        return Err(AuthError::new(format!(
+            "refresh failed (HTTP {status}): {err}"
+        )));
+    }
+    let (ms_token, next_refresh) = parse_ms_token_body(&text)?;
+    let (xbl_token, uhs) = xbox_live(&ms_token)?;
+    let xsts_token = xsts(&xbl_token)?;
+    let access_token = minecraft_login(&uhs, &xsts_token)?;
+    let (uuid, username) = profile(&access_token)?;
+    Ok(Account {
+        access_token,
+        uuid,
+        uuid_hex: format!("{uuid:032x}"),
+        username,
+        refresh_token: next_refresh.or_else(|| Some(refresh_token.to_string())),
+    })
+}
+
 fn parse_device_code_body(text: &str) -> Result<DeviceCode> {
     let json = Json::parse(text)?;
     let user_code = json
@@ -250,12 +306,12 @@ pub fn device_code(client_id: &str) -> Result<DeviceCode> {
 
 /// Poll the token endpoint until the user signs in (or the flow ends).
 /// `on_poll` is called once per retry, e.g. for the CLI to re-display progress.
-/// Returns the Microsoft access token.
+/// Returns the Microsoft access token and, if issued, the refresh token.
 pub fn poll_device_token(
     client_id: &str,
     code: &DeviceCode,
     mut on_poll: impl FnMut(),
-) -> Result<String> {
+) -> Result<(String, Option<String>)> {
     let mut interval = code.interval;
     let deadline = std::time::Instant::now() + Duration::from_secs(code.expires_in.min(MAX_POLL_SECONDS));
 
@@ -274,12 +330,7 @@ pub fn poll_device_token(
         ]);
         let (status, text) = post_form(TOKEN_URL, &body)?;
         if status == 200 {
-            let json = Json::parse(&text)?;
-            return json
-                .get("access_token")
-                .and_then(Json::as_str)
-                .map(str::to_string)
-                .ok_or_else(|| AuthError::new("token response missing access_token"));
+            return parse_ms_token_body(&text);
         }
         // 4xx — parse the error body and decide what to do.
         let json = Json::parse(&text).unwrap_or(Json::Null);
@@ -537,6 +588,9 @@ pub struct Account {
     pub uuid_hex: String,
     /// The Minecraft profile name — what the server sees in Login Start.
     pub username: String,
+    /// The Microsoft refresh token from the latest grant, if the server issued
+    /// one.  Keep it around to sign in silently next time (`ensure_account`).
+    pub refresh_token: Option<String>,
 }
 
 impl Account {
@@ -571,7 +625,7 @@ pub fn authenticate(
 ) -> Result<Account> {
     let code = device_code(client_id)?;
     on_prompt(&code);
-    let ms_token = poll_device_token(client_id, &code, on_poll)?;
+    let (ms_token, refresh_token) = poll_device_token(client_id, &code, on_poll)?;
     let (xbl_token, uhs) = xbox_live(&ms_token)?;
     let xsts_token = xsts(&xbl_token)?;
     let access_token = minecraft_login(&uhs, &xsts_token)?;
@@ -581,7 +635,157 @@ pub fn authenticate(
         uuid,
         uuid_hex: format!("{uuid:032x}"),
         username,
+        refresh_token,
     })
+}
+
+// ---------------------------------------------------------------------------
+// session persistence: sign in once, then stay signed in
+// ---------------------------------------------------------------------------
+
+/// A saved sign-in: enough to silently renew the session next run.
+#[derive(Clone, Debug)]
+pub struct StoredSession {
+    pub username: String,
+    pub uuid: String,
+    pub refresh_token: String,
+    pub saved_at_secs: u64,
+}
+
+/// Default location for the session file: `$MENACE_SESSION_FILE` or
+/// `$XDG_CACHE_HOME/menace/session.json`, else `$HOME/.cache/menace/session.json`.
+/// Returns `None` when no home directory can be determined (the CLI then
+/// refuses `--online` with a helpful message).
+pub fn default_session_path() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("MENACE_SESSION_FILE") {
+        return Some(std::path::PathBuf::from(p));
+    }
+    let base = match std::env::var_os("XDG_CACHE_HOME") {
+        Some(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::PathBuf::from(std::env::var_os("HOME")?).join(".cache"),
+    };
+    Some(base.join("menace").join("session.json"))
+}
+
+/// Load a previously saved session, if the file exists and parses.
+pub fn load_session(path: &std::path::Path) -> Result<Option<StoredSession>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(AuthError::new(format!("reading session file: {e}"))),
+    };
+    let json = Json::parse(&text)?;
+    let field = |name: &str| -> Result<String> {
+        json.get(name)
+            .and_then(Json::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| AuthError::new(format!("session file missing {name}")))
+    };
+    Ok(Some(StoredSession {
+        username: field("username")?,
+        uuid: field("uuid")?,
+        refresh_token: field("refresh_token")?,
+        saved_at_secs: json
+            .get("saved_at")
+            .and_then(Json::as_int)
+            .unwrap_or(0) as u64,
+    }))
+}
+
+/// Persist a session (0600 on unix — it holds the account's refresh token).
+pub fn save_session(path: &std::path::Path, session: &StoredSession) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| AuthError::new(format!("creating session dir: {e}")))?;
+    }
+    let body = Json::obj()
+        .with("username", session.username.clone())
+        .with("uuid", session.uuid.clone())
+        .with("refresh_token", session.refresh_token.clone())
+        .with("saved_at", session.saved_at_secs as i64)
+        .to_string();
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .map_err(|e| AuthError::new(format!("writing session file: {e}")))?;
+        f.write_all(body.as_bytes())
+            .map_err(|e| AuthError::new(format!("writing session file: {e}")))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| AuthError::new(format!("restricting session file: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, body).map_err(|e| AuthError::new(format!("writing session file: {e}")))?;
+    Ok(())
+}
+
+/// Delete the saved session (CLI `--logout`).
+pub fn logout(path: &std::path::Path) -> bool {
+    std::fs::remove_file(path).is_ok()
+}
+
+/// Resolve the account to use: try the saved session's refresh token first,
+/// fall back to the interactive device-code flow, and persist whichever
+/// succeeds.  `on_prompt`/`on_poll` are only called when a fresh sign-in is
+/// actually needed.
+pub fn ensure_account(
+    client_id: &str,
+    session_path: &std::path::Path,
+    on_prompt: impl FnOnce(&DeviceCode),
+    on_poll: impl FnMut(),
+) -> Result<Account> {
+    let saved = load_session(session_path).map_err(|e| {
+        AuthError::new(format!("ignoring unreadable session ({e}) — sign in again"))
+    });
+    if let Ok(Some(session)) = saved {
+        match refresh(client_id, &session.refresh_token) {
+            Ok(account) => {
+                let _ = save_session(
+                    session_path,
+                    &StoredSession {
+                        username: account.username.clone(),
+                        uuid: account.uuid_hex.clone(),
+                        refresh_token: account
+                            .refresh_token
+                            .clone()
+                            .unwrap_or_else(|| session.refresh_token.clone()),
+                        saved_at_secs: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0),
+                    },
+                );
+                return Ok(account);
+            }
+            // fall through to the interactive flow on any refresh failure
+            Err(_) => {}
+        }
+    }
+    let account = authenticate(client_id, on_prompt, on_poll)?;
+    let _ = save_session(
+        session_path,
+        &StoredSession {
+            username: account.username.clone(),
+            uuid: account.uuid_hex.clone(),
+            refresh_token: account
+                .refresh_token
+                .clone()
+                .ok_or_else(|| AuthError::new(
+                    "sign-in did not return a refresh token — the app registration needs \
+                     the offline_access scope",
+                ))?,
+            saved_at_secs: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        },
+    );
+    Ok(account)
 }
 
 #[cfg(test)]
@@ -695,10 +899,82 @@ mod tests {
             uuid: 0x986dec87b7ec47ff89ff033fdb95c4b5u128,
             uuid_hex: "986dec87b7ec47ff89ff033fdb95c4b5".into(),
             username: "Steve".into(),
+            refresh_token: Some("rt".into()),
         };
         assert_eq!(
             account.uuid_with_dashes(),
             "986dec87-b7ec-47ff-89ff-033fdb95c4b5"
         );
+    }
+
+    #[test]
+    fn refresh_request_body_has_the_right_grant() {
+        let out = refresh_request_body("client-abc", "M.R3_REFRESH");
+        assert!(out.contains("client_id=client-abc"));
+        assert!(out.contains("grant_type=refresh_token"));
+        assert!(out.contains("refresh_token=M.R3_REFRESH"));
+        assert!(!out.contains("scope="));
+    }
+
+    #[test]
+    fn parse_ms_token_body_keeps_the_refresh_token() {
+        let (access, refresh) = parse_ms_token_body(
+            r#"{"token_type":"Bearer","expires_in":86399,"access_token":"M.C511","refresh_token":"M.R3_BL1"}"#,
+        )
+        .unwrap();
+        assert_eq!(access, "M.C511");
+        assert_eq!(refresh.as_deref(), Some("M.R3_BL1"));
+        // a grant without offline_access yields None, not an error
+        let (access, refresh) = parse_ms_token_body(r#"{"access_token":"x"}"#).unwrap();
+        assert_eq!(access, "x");
+        assert!(refresh.is_none());
+    }
+
+    #[test]
+    fn sessions_round_trip_through_the_store() {
+        let path = std::env::temp_dir().join(format!(
+            "menace-test-session-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        assert!(load_session(&path).unwrap().is_none());
+
+        save_session(
+            &path,
+            &StoredSession {
+                username: "Steve".into(),
+                uuid: "986dec87b7ec47ff89ff033fdb95c4b5".into(),
+                refresh_token: "M.R3_BL1".into(),
+                saved_at_secs: 1_700_000_000,
+            },
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "session file must be owner-only");
+        }
+
+        let loaded = load_session(&path).unwrap().unwrap();
+        assert_eq!(loaded.username, "Steve");
+        assert_eq!(loaded.uuid, "986dec87b7ec47ff89ff033fdb95c4b5");
+        assert_eq!(loaded.refresh_token, "M.R3_BL1");
+        assert_eq!(loaded.saved_at_secs, 1_700_000_000);
+
+        assert!(logout(&path));
+        assert!(load_session(&path).unwrap().is_none());
+    }
+
+    #[test]
+    fn load_session_rejects_incomplete_files() {
+        let path = std::env::temp_dir().join(format!(
+            "menace-test-session-bad-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, r#"{"username":"Steve"}"#).unwrap();
+        assert!(load_session(&path).is_err(), "missing fields must error");
+        let _ = std::fs::remove_file(&path);
     }
 }

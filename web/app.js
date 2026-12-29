@@ -2269,6 +2269,7 @@ const player = {
   xpLevel: 0,
   entityId: null,
   hotbar: [],
+  container: null,
   entities: [],
   players: [],      // tab list: name, gamemode, latency, display
   received: false,
@@ -2286,6 +2287,7 @@ function onState(message) {
   player.flying = p.flying;
   player.onGround = p.on_ground;
   player.hotbar = p.hotbar;
+  player.container = p.container || null;
   player.entities = message.entities || [];
   player.players = message.players || [];
   player.time = p.time ?? 0;
@@ -2318,9 +2320,67 @@ function onState(message) {
     heldSlot = p.held_slot;
   }
   updateHotbar();
+  updateContainerPanel();
   updateStats();
   updateTablist();
   updateDebug();
+}
+
+// ---------------------------------------------------------------- container UI
+// The gateway reports any open container (chest, crafting table, or a server
+// GUI like Hypixel's game-menu compass).  Clicking a slot sends a real
+// vanilla click through the bot, so games can be joined without leaving the
+// browser.
+
+const containerEl = document.getElementById('container');
+const containerGridEl = document.getElementById('container-grid');
+const containerTitleEl = document.getElementById('container-title');
+
+function updateContainerPanel() {
+  const container = player.container;
+  if (!container || !Array.isArray(container.slots)) {
+    containerEl.hidden = true;
+    containerGridEl.innerHTML = '';
+    return;
+  }
+  containerEl.hidden = false;
+  containerTitleEl.textContent = container.title || 'container';
+  if (containerGridEl.childElementCount !== container.slots.length) {
+    containerGridEl.innerHTML = '';
+    container.slots.forEach((stack, index) => {
+      const slot = document.createElement('div');
+      slot.className = 'cslot';
+      slot.title = `slot ${index}`;
+      slot.addEventListener('click', () => {
+        net.send({
+          t: 'click',
+          window_id: container.window_id,
+          slot: index,
+          button: 0,
+          mode: 'pickup',
+        });
+      });
+      containerGridEl.appendChild(slot);
+    });
+  }
+  container.slots.forEach((stack, index) => {
+    const slot = containerGridEl.children[index];
+    if (!slot) return;
+    let canvas = slot.querySelector('canvas');
+    if (!canvas) {
+      canvas = document.createElement('canvas');
+      canvas.width = 32;
+      canvas.height = 32;
+      slot.appendChild(canvas);
+      const count = document.createElement('span');
+      count.className = 'count';
+      slot.appendChild(count);
+    }
+    const name = itemNameOf(stack ? stack.id : 0);
+    drawItemIcon(canvas, name);
+    const count = slot.querySelector('.count');
+    if (count) count.textContent = name && stack && stack.count > 1 ? stack.count : '';
+  });
 }
 
 // --------------------------------------------------------------------- input
@@ -2398,6 +2458,9 @@ window.addEventListener('keydown', (event) => {
   if (event.code === 'KeyT') { event.preventDefault(); openChat(); return; }
   if (event.code === 'KeyF') { net.send({ t: 'fly', enabled: !player.flying }); return; }
   if (event.code === 'KeyR') { net.send({ t: 'respawn' }); return; }
+  // right-click in the air with the held item — opens server GUIs like
+  // Hypixel's game-menu compass
+  if (event.code === 'KeyH') { net.send({ t: 'use', hand: 0 }); return; }
   if (event.code === 'KeyV') { event.preventDefault(); toggleTopDown(); return; }
   if (event.code === 'F1') { event.preventDefault(); toggleHud(); return; }
   if (event.code === 'F3') { event.preventDefault(); toggleDebug(); return; }
@@ -2800,6 +2863,7 @@ function drawItemIcon(canvas, name) {
 /// Repaint everything that shows icons (called when an atlas finishes loading).
 function refreshIcons() {
   updateHotbar();
+  updateContainerPanel();
   for (const icon of paletteEl.querySelectorAll('canvas')) {
     drawItemIcon(icon, icon.dataset.name);
   }
