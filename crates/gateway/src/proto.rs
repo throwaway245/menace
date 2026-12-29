@@ -188,6 +188,20 @@ pub fn encode_state(
         .with("view_distance", player.view_distance as i64)
         .with("dimension", player.dimension.clone())
         .with("time", player.world_time)
+        .with("world_age", player.world_age)
+        .with(
+            "digging",
+            match player.digging {
+                Some((x, y, z, progress)) => Json::Array(vec![
+                    Json::Int(x as i64),
+                    Json::Int(y as i64),
+                    Json::Int(z as i64),
+                    Json::Float(round(progress as f64, 3)),
+                ]),
+                // Absent rather than null so the page can just check the key.
+                None => Json::Null,
+            },
+        )
         .with(
             "hotbar",
             Json::Array(

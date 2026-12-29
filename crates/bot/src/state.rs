@@ -143,6 +143,12 @@ pub struct PlayerState {
     pub dimension: String,
     pub dimension_type: String,
     pub world_time: i64,
+    /// The server's total day counter from `Time Update` — drives the moon
+    /// phase shown by the web viewer.
+    pub world_age: i64,
+    /// The block the bot is currently digging in survival mode, with progress
+    /// 0..1 — the web viewer draws the matching crack overlay from it.
+    pub digging: Option<(i32, i32, i32, f32)>,
     pub held_slot: i8,
     pub xp_level: i32,
     pub alive: bool,
@@ -193,6 +199,8 @@ impl Default for PlayerState {
             dimension: "minecraft:overworld".into(),
             dimension_type: "minecraft:overworld".into(),
             world_time: 0,
+            world_age: 0,
+            digging: None,
             held_slot: 0,
             xp_level: 0,
             alive: true,

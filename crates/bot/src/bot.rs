@@ -799,18 +799,25 @@ fn ready_to_move(shared: &BotShared) -> bool {
     world.chunks.contains_key(&(bx >> 4, bz >> 4))
 }
 
-/// Complete an in-progress survival dig once its time is up.
-fn poll_digging(conn: &mut Connection, st: &mut LoopState) {
+/// Complete an in-progress survival dig once its time is up, and mirror the
+/// current dig target + progress into shared state so the web viewer can draw
+/// the matching crack overlay.
+fn poll_digging(shared: &Arc<BotShared>, conn: &mut Connection, st: &mut LoopState) {
     let Some(((x, y, z), started, duration)) = st.digging else {
         return;
     };
-    if started.elapsed() >= duration {
+    let elapsed = started.elapsed();
+    if elapsed >= duration {
         st.sequence += 1;
         let (id, payload) = sb::player_action(2, x, y, z, 1, st.sequence);
         let _ = conn.write_packet(id, &payload);
         let (id, payload) = sb::swing_arm(0);
         let _ = conn.write_packet(id, &payload);
         st.digging = None;
+        shared.state.write().unwrap().digging = None;
+    } else {
+        let progress = elapsed.as_secs_f32() / duration.as_secs_f32();
+        shared.state.write().unwrap().digging = Some((x, y, z, progress));
     }
 }
 
@@ -820,7 +827,7 @@ fn tick_once(
     st: &mut LoopState,
     ev_tx: &Sender<Event>,
 ) {
-    poll_digging(conn, st);
+    poll_digging(shared, conn, st);
 
     // Auto-respawn: wait a second after death, then ask the server.  The
     // request is sent once per death; a successful respawn flips `alive` back
@@ -1035,6 +1042,7 @@ fn handle_command(
                 // survival: the server only accepts "finished digging" once the
                 // block's break time has really elapsed, so hold it for a while
                 st.digging = Some(((x, y, z), Instant::now(), Duration::from_millis(1200)));
+                shared.state.write().unwrap().digging = Some((x, y, z, 0.0));
             }
         }
         Command::PlaceBlock { x, y, z, face } => {
@@ -1654,7 +1662,10 @@ fn handle_packet(
             world_age,
             time_of_day,
         } => {
-            shared.state.write().unwrap().world_time = time_of_day;
+            let mut st = shared.state.write().unwrap();
+            st.world_time = time_of_day;
+            st.world_age = world_age;
+            drop(st);
             let _ = ev_tx.send(Event::WorldTime {
                 age: world_age,
                 time: time_of_day,

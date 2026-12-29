@@ -7,6 +7,29 @@ All notable changes to Menace are documented here.  The project follows
 
 ### Added
 
+- **Vanilla-look web viewer (round 3).** The browser renderer now mimics the
+  game's lighting and atmosphere:
+  - smooth per-vertex lighting with ambient occlusion and Minecraft's
+    directional face shades (top 1.0, bottom 0.5, N-S 0.8, E-W 0.6), including
+    the anisotropy-fixing quad flip, plus voxel sky/block light propagation
+    with warm torch tints and emissive blocks (torches, glowstone, lava, …);
+  - textured sun, moon (with the real 8-phase moon_phases atlas driven by the
+    world age) and the drifting clouds.png layer at y=192, over a day/night
+    sky with twilight horizon tint and stars; fog matches the daylight curve,
+    and being inside water or lava switches to dense coloured fog;
+  - first-person held block with the dig swing and view bobbing, block-break
+    crack overlay (client-generated 10-stage strip), and per-entity light
+    sampling so mobs are dark in caves and glow near torches;
+  - `PlayerState.world_age` and `PlayerState.digging` (`Some((x, y, z,
+    progress 0..1))`), forwarded in the `/state` JSON as `player.world_age`
+    and `player.digging`.
+- `tools/e2e/fake_gateway.py` + `tools/e2e/smoke_browser.py`: an offline
+  browser smoke test — a small synthetic world (hills, pond, tree, torches,
+  glass) served over the real `/ws` wire format, screenshotted by headless
+  Chromium in day / night / underwater and checked for GL errors (`SMOKE OK`).
+
+### Added
+
 - **Containers and inventories.** The bot now tracks the full player
   inventory (window 0: crafting grid, armor, main inventory, hotbar, off-hand)
   and every container it opens (chest, furnace, crafting table…):

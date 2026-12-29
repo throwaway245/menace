@@ -140,7 +140,8 @@ the same loop it would use for a mesh — one pass, no allocations per block.
 
 **JSON**: `{"t":"hello", username, server, dimension, min_y, height, version}`,
 `{"t":"state", tick, ping, connected, player:{pos,eye,yaw,pitch,health,food,gamemode,flying,
-hotbar[],…}, entities:[…], container:{window_id,menu,title,slots[]} (while a container is open)}`,
+time,world_age,digging:[x,y,z,progress]|null,hotbar[],…}, entities:[…],
+container:{window_id,menu,title,slots[]} (while a container is open)}`,
 `{"t":"chat", seq, text, component}`, `{"t":"event", kind, detail}`.
 
 ### Browser → server

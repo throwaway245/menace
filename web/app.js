@@ -19,12 +19,6 @@ const SECTION_VOLUME = 4096;
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 const lerp = (a, b, t) => a + (b - a) * t;
 
-function hash3(x, y, z) {
-  let h = Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263) + Math.imul(z | 0, 1442695041);
-  h = Math.imul(h ^ (h >>> 13), 1274126177);
-  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
-}
-
 // ----------------------------------------------------------------- textures
 //
 // Procedurally generated 16x16 textures packed into a 512x512 atlas (32 slots
@@ -500,7 +494,7 @@ const SHAPE = {
   PANE: 8, DOOR: 9, TRAPDOOR: 10, SMALLBOX: 11, SIGN: 12, LADDER: 13, RAIL: 14,
   INVISIBLE: 15,
 };
-const FLAG_OPAQUE = 1, FLAG_SOLID = 2, FLAG_CUTOUT = 4, FLAG_WATER = 8;
+const FLAG_OPAQUE = 1, FLAG_SOLID = 2, FLAG_CUTOUT = 4, FLAG_WATER = 8, FLAG_FULLBRIGHT = 16;
 
 const blocks = {
   ready: false,
@@ -537,6 +531,9 @@ const STATE = {
   texTop: null,     // Uint16Array — atlas slot of the top face
   texSide: null,    // Uint16Array — atlas slot of the side face
   texBot: null,     // Uint16Array — atlas slot of the bottom face
+  axis: null,       // Uint8Array — 0 x, 1 y, 2 z (logs, pillars)
+  glow: null,       // Uint8Array — light emitted (0 = none)
+  extra: null,      // Uint8Array — extra light opacity (water, leaves, ice)
 };
 
 function buildStateTables() {
@@ -548,6 +545,9 @@ function buildStateTables() {
   const top = new Uint16Array(count);
   const side = new Uint16Array(count);
   const bottom = new Uint16Array(count);
+  const axis = new Uint8Array(count);
+  const glow = new Uint8Array(count);
+  const extra = new Uint8Array(count);
   const boxes = new Array(count);
 
   for (let id = 0; id < count; id++) {
@@ -555,6 +555,7 @@ function buildStateTables() {
     const flags = blocks.flagsOfState[id];
     const props = blocks.propsOfState[id];
     const name = blocks.names[blocks.nameOfState[id]];
+    const short = name.replace(/^minecraft:/, '');
 
     shape[id] = sh;
     opaque[id] = sh === SHAPE.CUBE && (flags & FLAG_OPAQUE) !== 0 ? 1 : 0;
@@ -567,6 +568,16 @@ function buildStateTables() {
       (!(flags & FLAG_OPAQUE) && /glass|ice|slime|honey/.test(name))
         ? 1
         : 0;
+    axis[id] = (props >> 4) & 3;
+    glow[id] = EMISSIVE[short] ?? ((flags & FLAG_FULLBRIGHT) !== 0 ? 15 : 0);
+    // extra light opacity: how much more than the usual 1 a beam loses
+    // crossing this cell (vanilla: water 1, leaves 1, ice 2ish)
+    extra[id] =
+      sh === SHAPE.LIQUID ? 1
+      : /_leaves$/.test(short) ? 1
+      : short === 'ice' || short === 'frosted_ice' ? 2
+      : short === 'cobweb' ? 3
+      : 0;
 
     // 4th byte of the name colour is the "tint" flag: the texture already
     // carries the block's identity, so there is no per-vertex colour to
@@ -585,6 +596,9 @@ function buildStateTables() {
   STATE.texTop = top;
   STATE.texSide = side;
   STATE.texBot = bottom;
+  STATE.axis = axis;
+  STATE.glow = glow;
+  STATE.extra = extra;
   STATE.boxes = boxes;
   buildAtlasGL();
 }
@@ -636,6 +650,260 @@ const stateName = (id) => (id >= 0 && id < blocks.count ? blocks.names[blocks.na
 const stateShape = (id) => (id >= 0 && id < blocks.count ? blocks.shapeOfState[id] : SHAPE.AIR);
 const stateFlags = (id) => (id >= 0 && id < blocks.count ? blocks.flagsOfState[id] : 0);
 const stateProps = (id) => (id >= 0 && id < blocks.count ? blocks.propsOfState[id] : 0);
+
+// ------------------------------------------------------------ voxel lighting
+// Client-side approximation of vanilla lighting, so caves go dark and torches
+// pool warm light exactly like the game.  The gateway does not ship light data
+// (a client that refuses a chunk freezes — see docs/protocol.md), so light is
+// computed here from the blocks we already have:
+//
+//   skylight  15 straight down from the sky; free while 15 through air,
+//             -1 per step afterwards; BFS spreads it into overhangs/caves
+//   blocklight emitter blocks, -1 per step in every direction
+//   brightness l / (4 - 3 l) — the vanilla curve — with a warm tint for
+//             block light and the day factor scaling skylight
+//
+// A whole 3x3-chunk region is lit each time a chunk is meshed.  That keeps
+// meshes seam-free: neighbouring chunks evaluate the same cells from the same
+// block data, so the values agree across chunk borders.
+const EMISSIVE = {
+  torch: 14, wall_torch: 14, soul_torch: 10, soul_wall_torch: 10,
+  redstone_torch: 7, redstone_wall_torch: 7, lantern: 15, soul_lantern: 10,
+  glowstone: 15, sea_lantern: 15, shroomlight: 15, jack_o_lantern: 15,
+  lava: 15, fire: 15, soul_fire: 10, campfire: 15, soul_campfire: 10,
+  end_rod: 14, magma_block: 3, crying_obsidian: 10, glow_lichen: 7,
+  amethyst_cluster: 5, large_amethyst_bud: 4, medium_amethyst_bud: 3,
+  small_amethyst_bud: 2, respawn_anchor: 15, conduit: 15, beacon: 15,
+  nether_portal: 11, end_gateway: 15, redstone_lamp: 15,
+  ochre_froglight: 15, verdant_froglight: 15, pearlescent_froglight: 15,
+  sea_pickle: 6, furnace: 13, smoker: 13, blast_furnace: 13,
+  brown_mushroom: 1,
+};
+
+const AO_FACTORS = [1.0, 0.62, 0.44, 0.32];
+
+const lightRegion = {
+  x0: 0, y0: 0, z0: 0, w: 0, h: 0, d: 0,
+  sky: null, blk: null, opq: null, ext: null,
+  cap: 0,
+};
+let lightQueue = new Int32Array(1 << 16);
+let lightQueueLen = 0;
+let lightEnabled = true;
+
+function lightPush(idx) {
+  if (lightQueueLen >= lightQueue.length) {
+    const grown = new Int32Array(lightQueue.length * 2);
+    grown.set(lightQueue);
+    lightQueue = grown;
+  }
+  lightQueue[lightQueueLen++] = idx;
+}
+
+/// Light the 3x3-chunk region around chunk (cx, cz) into `lightRegion`.
+function computeLight(cx, cz) {
+  const w = 48, d = 48;
+  // vertical range: the sections that exist anywhere in the region, padded by
+  // one section each way so face sampling never leaves the grid
+  let lo = null, hi = null;
+  for (let ox = -1; ox <= 1; ox++) {
+    for (let oz = -1; oz <= 1; oz++) {
+      const chunk = world.chunks.get(chunkKey(cx + ox, cz + oz));
+      if (!chunk) continue;
+      for (const sy of chunk.secs.keys()) {
+        if (lo === null || sy < lo) lo = sy;
+        if (hi === null || sy > hi) hi = sy;
+      }
+    }
+  }
+  if (lo === null) { lo = world.minY >> 4; hi = lo; }
+  const y0 = Math.max(world.minY, (lo - 1) * 16);
+  const y1 = Math.min(world.minY + world.height, (hi + 2) * 16);
+  const h = y1 - y0;
+  const volume = w * d * h;
+  if (lightRegion.cap < volume) {
+    lightRegion.cap = volume;
+    lightRegion.sky = new Uint8Array(volume);
+    lightRegion.blk = new Uint8Array(volume);
+    lightRegion.opq = new Uint8Array(volume);
+    lightRegion.ext = new Uint8Array(volume);
+  }
+  lightRegion.x0 = (cx - 1) * 16;
+  lightRegion.z0 = (cz - 1) * 16;
+  lightRegion.y0 = y0;
+  lightRegion.w = w; lightRegion.d = d; lightRegion.h = h;
+  lightRegion.sky.fill(0, 0, volume);
+  lightRegion.blk.fill(0, 0, volume);
+  lightRegion.opq.fill(0, 0, volume);
+  lightRegion.ext.fill(0, 0, volume);
+
+  const yStride = w * d, zStride = w;
+  const opqOf = STATE.opaque, extOf = STATE.extra, glowOf = STATE.glow;
+
+  // pass 1: copy opacity / extra opacity / emitters out of the sections
+  const emitters = [];
+  for (let ox = -1; ox <= 1; ox++) {
+    for (let oz = -1; oz <= 1; oz++) {
+      const chunk = world.chunks.get(chunkKey(cx + ox, cz + oz));
+      if (!chunk) continue;
+      const bx = (cx + ox) * 16, bz = (cz + oz) * 16;
+      for (const [sy, sec] of chunk.secs) {
+        const baseY = sy * 16;
+        if (baseY + 16 <= y0 || baseY >= y1) continue;
+        const data = decodeSection(sec);
+        for (let i = 0; i < SECTION_VOLUME; i++) {
+          const state = data[i];
+          const opq = opqOf[state], ext = extOf[state], glow = glowOf[state];
+          if (!opq && !ext && !glow) continue;
+          const ly = i >> 8;
+          const y = baseY + ly;
+          if (y < y0 || y >= y1) continue;
+          // section layout is (y<<8)|(z<<4)|x with x,z local to the chunk
+          const x = bx + (i & 15);
+          const z = bz + ((i >> 4) & 15);
+          const j = (y - y0) * yStride + (z - lightRegion.z0) * zStride + (x - lightRegion.x0);
+          if (opq) lightRegion.opq[j] = 1;
+          if (ext) lightRegion.ext[j] = ext;
+          if (glow) emitters.push(j, glow);
+        }
+      }
+    }
+  }
+
+  // pass 2: skylight columns — 15 straight down through air, attenuated below
+  for (let z = 0; z < d; z++) {
+    for (let x = 0; x < w; x++) {
+      let cur = 15;
+      let idx = (h - 1) * yStride + z * zStride + x;
+      for (let y = y1 - 1; y >= y0; y--, idx -= yStride) {
+        const opq = lightRegion.opq[idx];
+        const ext = lightRegion.ext[idx];
+        if (opq) cur = 0;
+        else if (cur === 15 && ext === 0) { /* free while 15 */ }
+        else cur = Math.max(0, cur - Math.max(1, ext));
+        lightRegion.sky[idx] = cur;
+      }
+    }
+  }
+
+  // pass 3: BFS — skylight into overhangs and caves, block light from emitters
+  const sky = lightRegion.sky, blk = lightRegion.blk, opq = lightRegion.opq, ext = lightRegion.ext;
+
+  // seed with cells next to a dimmer transparent neighbour (open-sky cells
+  // that are already uniform 15 would only waste queue work)
+  lightQueueLen = 0;
+  for (let y = 0; y < h; y++) {
+    for (let z = 0; z < d; z++) {
+      let idx = y * yStride + z * zStride;
+      for (let x = 0; x < w; x++, idx++) {
+        const l = sky[idx];
+        if (l <= 1 || opq[idx]) continue;
+        if (x > 0 && !opq[idx - 1] && sky[idx - 1] < l - 1) { lightPush(idx); continue; }
+        if (x < w - 1 && !opq[idx + 1] && sky[idx + 1] < l - 1) { lightPush(idx); continue; }
+        if (z > 0 && !opq[idx - zStride] && sky[idx - zStride] < l - 1) { lightPush(idx); continue; }
+        if (z < d - 1 && !opq[idx + zStride] && sky[idx + zStride] < l - 1) { lightPush(idx); continue; }
+      }
+    }
+  }
+  while (lightQueueLen > 0) {
+    const idx = lightQueue[--lightQueueLen];
+    const l = sky[idx];
+    if (l <= 1) continue;
+    const x = idx % w, zRest = (idx / w) | 0, z = zRest % d;
+    for (let dir = 0; dir < 6; dir++) {
+      let t = idx;
+      if (dir === 0) { if (x === 0) continue; t -= 1; }
+      else if (dir === 1) { if (x === w - 1) continue; t += 1; }
+      else if (dir === 2) { if (z === 0) continue; t -= zStride; }
+      else if (dir === 3) { if (z === d - 1) continue; t += zStride; }
+      else if (dir === 4) { if (zRest < d) continue; t -= yStride; }
+      else { if (zRest >= (h - 1) * d) continue; t += yStride; }
+      if (opq[t]) continue;
+      let nl = l - 1 - ext[t];
+      if (dir === 4 && l === 15 && ext[t] === 0) nl = 15; // straight down stays 15
+      if (nl > sky[t]) {
+        sky[t] = nl;
+        if (nl > 1) lightPush(t);
+      }
+    }
+  }
+
+  // block light: seed emitters, then relax
+  lightQueueLen = 0;
+  for (let i = 0; i < emitters.length; i += 2) {
+    const idx = emitters[i];
+    if (emitters[i + 1] > blk[idx]) {
+      blk[idx] = emitters[i + 1];
+      lightPush(idx);
+    }
+  }
+  while (lightQueueLen > 0) {
+    const idx = lightQueue[--lightQueueLen];
+    const l = blk[idx];
+    if (l <= 1) continue;
+    const x = idx % w, zRest = (idx / w) | 0, z = zRest % d;
+    for (let dir = 0; dir < 6; dir++) {
+      let t = idx;
+      if (dir === 0) { if (x === 0) continue; t -= 1; }
+      else if (dir === 1) { if (x === w - 1) continue; t += 1; }
+      else if (dir === 2) { if (z === 0) continue; t -= zStride; }
+      else if (dir === 3) { if (z === d - 1) continue; t += zStride; }
+      else if (dir === 4) { if (zRest < d) continue; t -= yStride; }
+      else { if (zRest >= (h - 1) * d) continue; t += yStride; }
+      if (opq[t]) continue;
+      const nl = l - 1 - ext[t];
+      if (nl > blk[t]) {
+        blk[t] = nl;
+        if (nl > 1) lightPush(t);
+      }
+    }
+  }
+}
+
+/// Sky light of a cell (15 when the cell is outside the lit region — a good
+/// default for the thin shell a mesh samples beyond its chunk).
+function lightSkyAt(x, y, z) {
+  const r = lightRegion;
+  if (x < r.x0 || x >= r.x0 + r.w || z < r.z0 || z >= r.z0 + r.d || y < r.y0 || y >= r.y0 + r.h) {
+    return y >= world.minY + 0 ? 15 : 0;
+  }
+  return r.sky[(y - r.y0) * r.w * r.d + (z - r.z0) * r.w + (x - r.x0)];
+}
+
+function lightBlkAt(x, y, z) {
+  const r = lightRegion;
+  if (x < r.x0 || x >= r.x0 + r.w || z < r.z0 || z >= r.z0 + r.d || y < r.y0 || y >= r.y0 + r.h) {
+    return 0;
+  }
+  return r.blk[(y - r.y0) * r.w * r.d + (z - r.z0) * r.w + (x - r.x0)];
+}
+
+function lightOpaqueAt(x, y, z) {
+  const r = lightRegion;
+  if (x < r.x0 || x >= r.x0 + r.w || z < r.z0 || z >= r.z0 + r.d || y < r.y0 || y >= r.y0 + r.h) {
+    const state = blockAt(x, y, z);
+    return state >= 0 && isOpaqueCube(state) ? 1 : 0;
+  }
+  return r.opq[(y - r.y0) * r.w * r.d + (z - r.z0) * r.w + (x - r.x0)];
+}
+
+/// Light brightness multiplier at a cell, as [r, g, b] — used to shade
+/// entities (and anything else without baked vertex light) like vanilla.
+function lightColorAt(x, y, z, day) {
+  const sky = (lightEnabled ? lightSkyAt(Math.floor(x), Math.floor(y), Math.floor(z)) : 15) / 15;
+  const blk = (lightEnabled ? lightBlkAt(Math.floor(x), Math.floor(y), Math.floor(z)) : 0) / 15;
+  return lightMix(sky * day, blk);
+}
+
+/// The vanilla-ish light curve: normalized sky/block in, [r,g,b] multiplier out.
+function lightMix(sky, blk) {
+  const l = Math.max(sky, blk);
+  let b = l / (4 - 3 * l);
+  b = 0.05 + 0.95 * b;
+  const warm = clamp((blk - sky) * 1.6, 0, 1) * 0.82;
+  return [b * (0.98 + 0.34 * warm), b * (1.0 + 0.07 * warm), b * (1.0 - 0.3 * warm)];
+}
+
 // ---------------------------------------------------------------- world access
 function decodeSection(sec) {
   if (sec.decoded) return sec.decoded;
@@ -796,46 +1064,31 @@ function queueMesh(cx, cz) {
 }
 
 // ------------------------------------------------------------------- geometry
+// Face shading is exactly vanilla's: the game multiplies each face by a fixed
+// factor — top 1.0, bottom 0.5, north/south 0.8, east/west 0.6 — and lets the
+// light engine (plus smooth-lighting AO) do the rest.
 const FACES = [
-  { n: [0, 1, 0],  v: [[0, 1, 0], [0, 1, 1], [1, 1, 1], [1, 1, 0]], shade: 1.0,  axis: 1, pos: 1 },
-  { n: [0, -1, 0], v: [[0, 0, 1], [0, 0, 0], [1, 0, 0], [1, 0, 1]], shade: 0.52, axis: 1, pos: 0 },
-  { n: [0, 0, 1],  v: [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]], shade: 0.82, axis: 2, pos: 1 },
-  { n: [0, 0, -1], v: [[1, 0, 0], [0, 0, 0], [0, 1, 0], [1, 1, 0]], shade: 0.74, axis: 2, pos: 0 },
-  { n: [1, 0, 0],  v: [[1, 0, 1], [1, 0, 0], [1, 1, 0], [1, 1, 1]], shade: 0.92, axis: 0, pos: 1 },
-  { n: [-1, 0, 0], v: [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]], shade: 0.68, axis: 0, pos: 0 },
+  { n: [0, 1, 0],  v: [[0, 1, 0], [0, 1, 1], [1, 1, 1], [1, 1, 0]], shade: 1.0, axis: 1, pos: 1 },
+  { n: [0, -1, 0], v: [[0, 0, 1], [0, 0, 0], [1, 0, 0], [1, 0, 1]], shade: 0.5, axis: 1, pos: 0 },
+  { n: [0, 0, 1],  v: [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]], shade: 0.8, axis: 2, pos: 1 },
+  { n: [0, 0, -1], v: [[1, 0, 0], [0, 0, 0], [0, 1, 0], [1, 1, 0]], shade: 0.8, axis: 2, pos: 0 },
+  { n: [1, 0, 0],  v: [[1, 0, 1], [1, 0, 0], [1, 1, 0], [1, 1, 1]], shade: 0.6, axis: 0, pos: 1 },
+  { n: [-1, 0, 0], v: [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]], shade: 0.6, axis: 0, pos: 0 },
 ];
 
 const QUAD_ORDER = [0, 1, 2, 0, 2, 3];
+const QUAD_ORDER_FLIP = [1, 2, 3, 1, 3, 0];
 
 class Geo {
   constructor() { this.solid = []; this.trans = []; this.cutout = []; }
 
-  /// Emit one axis-aligned face of a box.  Vertex layout: position (3),
-  /// uv (2), atlas slot (1), normal (3), shade (1) — 10 floats.
-  face(target, x, y, z, box, f, slot, shade) {
-    const x0 = box[0], y0 = box[1], z0 = box[2];
-    const x1 = box[3], y1 = box[4], z1 = box[5];
-    const n = f.n, v = f.v;
+  /// Emit one quad from four corners given in the face's ring order.  Each
+  /// corner is [x, y, z, u, v, shade, sky, blk]; the vertex is 9 floats.
+  quad(target, corners, slot, flip) {
+    const order = flip ? QUAD_ORDER_FLIP : QUAD_ORDER;
     for (let k = 0; k < 6; k++) {
-      const c = v[QUAD_ORDER[k]];
-      const uv = faceUv(f.axis, c);
-      target.push(
-        x + (c[0] ? x1 : x0),
-        y + (c[1] ? y1 : y0),
-        z + (c[2] ? z1 : z0),
-        uv[0], uv[1], slot, n[0], n[1], n[2], shade,
-      );
-    }
-  }
-
-  /// Emit an arbitrary quad (used by crossed plant sprites).
-  quad(target, x, y, z, v, slot, shade, n) {
-    for (let k = 0; k < 6; k++) {
-      const c = v[QUAD_ORDER[k]];
-      target.push(
-        x + c[0], y + c[1], z + c[2],
-        c[0], c[1], slot, n[0], n[1], n[2], shade,
-      );
+      const c = corners[order[k]];
+      target.push(c[0], c[1], c[2], c[3], c[4], slot, c[5], c[6], c[7]);
     }
   }
 }
@@ -851,12 +1104,28 @@ function faceUv(axis, c) {
 function boxOf(shape, props) {
   const half = (props >> 3) & 1;
   const level = (props >> 6) & 0xF;
+  const facing = props & 7;
   switch (shape) {
     case SHAPE.CUBE: return [[0, 0, 0, 1, 1, 1]];
     case SHAPE.SLAB: return half ? [[0, 0.5, 0, 1, 1, 1]] : [[0, 0, 0, 1, 0.5, 1]];
-    case SHAPE.STAIRS: return half
-      ? [[0, 0.5, 0, 1, 1, 1], [0, 0, 0, 1, 0.5, 0.5]]
-      : [[0, 0, 0, 1, 0.5, 1], [0, 0.5, 0, 1, 1, 0.5]];
+    case SHAPE.STAIRS: {
+      // the full slab sits at the bottom (or top) half; the step occupies the
+      // back half of the block, rotated to the state's facing
+      const rot = { 2: [0, 0], 3: [0, 1], 4: [1, 0], 5: [1, 1] };
+      const r = rot[facing] || [0, 0]; // [which axis, which end]
+      const lo = [[0, 0, 0, 1, 0.5, 1], [0, 0.5, 0, 1, 1, 0.5]];
+      const hi = [[0, 0.5, 0, 1, 1, 1], [0, 0, 0, 1, 0.5, 0.5]];
+      let boxes = half ? hi : lo;
+      if (r[0] === 1) {
+        // rotate 90°: swap x/z on the step box
+        const step = boxes[1];
+        boxes = [boxes[0], [r[1] ? 0.5 : 0, step[1], 0, r[1] ? 1 : 0.5, step[4], 1]];
+      } else if (r[1] === 1) {
+        const step = boxes[1];
+        boxes = [boxes[0], [step[0], step[1], 0.5, step[3], step[4], 1]];
+      }
+      return boxes;
+    }
     case SHAPE.LIQUID: return [[0, 0, 0, 1, 0.88, 1]];
     case SHAPE.FLAT: {
       const h = level > 0 ? level / 8 : 1;
@@ -865,7 +1134,14 @@ function boxOf(shape, props) {
     case SHAPE.FENCE: return [[0.375, 0, 0.375, 0.625, 1, 0.625]];
     case SHAPE.PANE: return [[0.4375, 0, 0, 0.5625, 1, 1], [0, 0, 0.4375, 1, 1, 0.5625]];
     case SHAPE.TRAPDOOR: return half ? [[0, 0.8125, 0, 1, 1, 1]] : [[0, 0, 0, 1, 0.1875, 1]];
-    case SHAPE.DOOR: return [[0, 0, 0, 1, 1, 0.1875]];
+    case SHAPE.DOOR: {
+      switch (facing) {
+        case 3: return [[0, 0, 0.8125, 1, 1, 1]];
+        case 4: return [[0, 0, 0, 0.1875, 1, 1]];
+        case 5: return [[0.8125, 0, 0, 1, 1, 1]];
+        default: return [[0, 0, 0, 1, 1, 0.1875]];
+      }
+    }
     case SHAPE.SIGN: return [[0.4375, 0, 0.4375, 0.5625, 1, 0.5625]];
     case SHAPE.LADDER: return [[0, 0, 0, 1, 1, 0.125]];
     case SHAPE.RAIL: return [[0, 0, 0, 1, 0.0625, 1]];
@@ -884,21 +1160,74 @@ const CROSS_A = [[0.15, 0, 0.15], [0.85, 0, 0.85], [0.85, 1, 0.85], [0.15, 1, 0.
 const CROSS_B = [[0.85, 0, 0.15], [0.15, 0, 0.85], [0.15, 1, 0.85], [0.85, 1, 0.15]];
 const CROSS_A_BACK = [CROSS_A[1], CROSS_A[0], CROSS_A[3], CROSS_A[2]];
 const CROSS_B_BACK = [CROSS_B[1], CROSS_B[0], CROSS_B[3], CROSS_B[2]];
-const NORMAL_Z = [0, 0, 1];
-const NORMAL_Z_BACK = [0, 0, -1];
+
+/// Per-corner smooth lighting + ambient occlusion for one face, vanilla
+/// style: each corner averages the light of the (up to) four cells that touch
+/// it on the face's outside, skipping solid ones, and dims by the AO table
+/// for the solid ones.  Returns 4 corners of [x,y,z,u,v,shade,sky,blk].
+function faceCorners(f, x, y, z, box) {
+  const x0 = box[0], y0 = box[1], z0 = box[2];
+  const x1 = box[3], y1 = box[4], z1 = box[5];
+  const nx = x + f.n[0], ny = y + f.n[1], nz = z + f.n[2];
+  const out = new Array(4);
+  for (let k = 0; k < 4; k++) {
+    const c = f.v[k];
+    const cx = c[0] ? x1 : x0;
+    const cy = c[1] ? y1 : y0;
+    const cz = c[2] ? z1 : z0;
+    let u, v;
+    if (f.axis === 1) { u = cx; v = cz; }
+    else if (f.axis === 0) { u = cz; v = cy; }
+    else { u = cx; v = cy; }
+    if (!lightEnabled) {
+      out[k] = [x + cx, y + cy, z + cz, u, v, f.shade, 1, 0];
+      continue;
+    }
+    // the two in-plane directions this corner reaches across
+    let dx = 0, dy = 0, dz = 0, ex = 0, ey = 0, ez = 0;
+    if (f.axis === 1) { dx = c[0] ? 1 : -1; ez = c[2] ? 1 : -1; }
+    else if (f.axis === 0) { dz = c[2] ? 1 : -1; ey = c[1] ? 1 : -1; }
+    else { dx = c[0] ? 1 : -1; ey = c[1] ? 1 : -1; }
+    const s1 = lightOpaqueAt(nx + dx, ny + dy, nz + dz);
+    const s2 = lightOpaqueAt(nx + ex, ny + ey, nz + ez);
+    const co = lightOpaqueAt(nx + dx + ex, ny + dy + ey, nz + dz + ez);
+    const ao = AO_FACTORS[(s1 && s2) ? 3 : s1 + s2 + co];
+    let sky = lightSkyAt(nx, ny, nz);
+    let blk = lightBlkAt(nx, ny, nz);
+    let n = 1;
+    if (!s1) {
+      sky += lightSkyAt(nx + dx, ny + dy, nz + dz);
+      blk += lightBlkAt(nx + dx, ny + dy, nz + dz);
+      n++;
+    }
+    if (!s2) {
+      sky += lightSkyAt(nx + ex, ny + ey, nz + ez);
+      blk += lightBlkAt(nx + ex, ny + ey, nz + ez);
+      n++;
+    }
+    if (!(s1 && s2) && !co) {
+      sky += lightSkyAt(nx + dx + ex, ny + dy + ey, nz + dz + ez);
+      blk += lightBlkAt(nx + dx + ex, ny + dy + ey, nz + dz + ez);
+      n++;
+    }
+    out[k] = [x + cx, y + cy, z + cz, u, v, f.shade * ao, sky / (n * 15), blk / (n * 15)];
+  }
+  return out;
+}
 
 /// Meshing is the hottest path in the client: it reads the precomputed state
 /// tables, uses numeric chunk keys and allocates nothing per block.
 function meshChunk(cx, cz) {
   const chunk = world.chunks.get(chunkKey(cx, cz));
   if (!chunk) return null;
+  if (lightEnabled) computeLight(cx, cz);
   const geo = new Geo();
   const bx = cx * CHUNK, bz = cz * CHUNK;
   const air = blocks.airState;
   const shapeOf = STATE.shape, opaqueOf = STATE.opaque;
   const transparentOf = STATE.transparent, cutoutOf = STATE.cutout;
   const topTex = STATE.texTop, sideTex = STATE.texSide, botTex = STATE.texBot;
-  const boxesOf = STATE.boxes;
+  const boxesOf = STATE.boxes, axisOf = STATE.axis;
 
   for (const [sy, sec] of chunk.secs) {
     const data = decodeSection(sec);
@@ -912,32 +1241,33 @@ function meshChunk(cx, cz) {
       // section index layout: (y << 8) | (z << 4) | x
       const lx = i & 15, lz = (i >> 4) & 15, ly = i >> 8;
       const x = bx + lx, y = baseY + ly, z = bz + lz;
-      const jitter = 0.94 + 0.12 * hash3(x, y, z);
       const isCutout = cutoutOf[state] === 1;
       const transparent = transparentOf[state] === 1;
       const target = isCutout ? geo.cutout : transparent ? geo.trans : geo.solid;
 
       if (shape === SHAPE.CROSS) {
         const slot = sideTex[state];
-        geo.quad(target, x, y, z, CROSS_A, slot, 0.96 * jitter, NORMAL_Z);
-        geo.quad(target, x, y, z, CROSS_B, slot, 0.96 * jitter, NORMAL_Z);
-        geo.quad(target, x, y, z, CROSS_A_BACK, slot, 0.88 * jitter, NORMAL_Z_BACK);
-        geo.quad(target, x, y, z, CROSS_B_BACK, slot, 0.88 * jitter, NORMAL_Z_BACK);
+        const sky = lightEnabled ? lightSkyAt(x, y, z) / 15 : 1;
+        const blk = lightEnabled ? lightBlkAt(x, y, z) / 15 : 0;
+        const mk = (p) => [x + p[0], y + p[1], z + p[2], p[0], p[1], 1.0, sky, blk];
+        geo.quad(target, [mk(CROSS_A[0]), mk(CROSS_A[1]), mk(CROSS_A[2]), mk(CROSS_A[3])], slot, false);
+        geo.quad(target, [mk(CROSS_B[0]), mk(CROSS_B[1]), mk(CROSS_B[2]), mk(CROSS_B[3])], slot, false);
+        geo.quad(target, [mk(CROSS_A_BACK[0]), mk(CROSS_A_BACK[1]), mk(CROSS_A_BACK[2]), mk(CROSS_A_BACK[3])], slot, false);
+        geo.quad(target, [mk(CROSS_B_BACK[0]), mk(CROSS_B_BACK[1]), mk(CROSS_B_BACK[2]), mk(CROSS_B_BACK[3])], slot, false);
         continue;
       }
 
       const boxes = boxesOf[state];
+      const axis = axisOf[state];
       for (let bi = 0; bi < boxes.length; bi++) {
         const box = boxes[bi];
-        const x0 = box[0], y0 = box[1], z0 = box[2];
-        const x1 = box[3], y1 = box[4], z1 = box[5];
         for (let fi = 0; fi < 6; fi++) {
           const face = FACES[fi];
           // cull only faces that sit on the block boundary
           const onBoundary =
-            face.axis === 0 ? (face.pos === 1 ? x1 === 1 : x0 === 0)
-            : face.axis === 1 ? (face.pos === 1 ? y1 === 1 : y0 === 0)
-            : (face.pos === 1 ? z1 === 1 : z0 === 0);
+            face.axis === 0 ? (face.pos === 1 ? box[3] === 1 : box[0] === 0)
+            : face.axis === 1 ? (face.pos === 1 ? box[4] === 1 : box[1] === 0)
+            : (face.pos === 1 ? box[5] === 1 : box[2] === 0);
           if (onBoundary) {
             let neighbour;
             // neighbours inside the same section need no lookup at all
@@ -947,9 +1277,24 @@ function meshChunk(cx, cz) {
             else neighbour = blockAt(x + face.n[0], y + face.n[1], z + face.n[2]);
             if (neighbour === -1 || opaqueOf[neighbour] === 1 || (neighbour === state && !isCutout)) continue;
           }
-          const shade = face.shade * jitter;
-          const slot = fi === 0 ? topTex[state] : fi === 1 ? botTex[state] : sideTex[state];
-          geo.face(target, x, y, z, box, face, slot, shade);
+          // vanilla texture mapping: y+ uses the top tile, y- the bottom tile;
+          // pillar blocks (logs and friends) show their end grain on the faces
+          // their axis points to.  An axis of 0 is ambiguous with "no axis
+          // property", so only treat x as a real axis when the block has
+          // matching, distinct cap textures (true for every pillar block).
+          const caps = topTex[state] === botTex[state] && topTex[state] !== sideTex[state];
+          let slot;
+          if (face.axis === 1) slot = face.pos === 1 ? topTex[state] : botTex[state];
+          else if (axis === 0 && face.axis === 0 && caps) slot = topTex[state];
+          else if (axis === 2 && face.axis === 2 && caps) slot = topTex[state];
+          else slot = sideTex[state];
+          const corners = faceCorners(face, x, y, z, box);
+          // vanilla's anisotropy fix: triangulate along the brighter diagonal
+          const b0 = corners[0][5] + corners[0][6] + corners[0][7];
+          const b1 = corners[1][5] + corners[1][6] + corners[1][7];
+          const b2 = corners[2][5] + corners[2][6] + corners[2][7];
+          const b3 = corners[3][5] + corners[3][6] + corners[3][7];
+          geo.quad(target, corners, slot, b0 + b2 > b1 + b3);
         }
       }
     }
@@ -969,24 +1314,43 @@ const VERTEX_SHADER = `#version 300 es
 in vec3 aPos;
 in vec2 aUv;
 in float aTex;
-in vec3 aNormal;
 in float aShade;
+in float aSky;
+in float aBlk;
 uniform mat4 uViewProj;
 uniform vec3 uEye;
-out vec3 vNormal;
 out float vDist;
 out vec2 vUv;
 flat out float vTex;
 out float vShade;
+out float vSky;
+out float vBlk;
 out vec3 vWorld;
 void main() {
-  vNormal = aNormal;
   vUv = aUv;
   vTex = aTex;
   vShade = aShade;
+  vSky = aSky;
+  vBlk = aBlk;
   vWorld = aPos;
   vDist = length(aPos - uEye);
   gl_Position = uViewProj * vec4(aPos, 1.0);
+}`;
+
+// Light is the vanilla model: skylight scales with the sun, block light does
+// not; the brighter of the two sets the level, the level maps through the
+// game's brightness curve, and block light tints warm while sky light stays
+// cool.  Face shade + smooth-lighting AO are baked per vertex (vShade).
+const LIGHT_GLSL = `
+float lightCurve(float l) {
+  float b = l / (4.0 - 3.0 * l);
+  return 0.05 + 0.95 * b;
+}
+vec3 lightColor(float sky, float blk) {
+  float l = max(sky, blk);
+  float b = lightCurve(l);
+  float warm = clamp((blk - sky) * 1.6, 0.0, 1.0) * 0.82;
+  return vec3(b * (0.98 + 0.34 * warm), b * (1.0 + 0.07 * warm), b * (1.0 - 0.3 * warm));
 }`;
 
 const FRAGMENT_SHADER = `#version 300 es
@@ -995,12 +1359,14 @@ uniform sampler2D uAtlas;
 uniform vec3 uFog;
 uniform float uFogNear;
 uniform float uFogFar;
-uniform vec3 uLight;
-in vec3 vNormal;
+uniform float uDay;
+${LIGHT_GLSL}
 in float vDist;
 in vec2 vUv;
 flat in float vTex;
 in float vShade;
+in float vSky;
+in float vBlk;
 in vec3 vWorld;
 out vec4 outColor;
 void main() {
@@ -1008,12 +1374,8 @@ void main() {
   vec2 tile = vec2(slot - floor(slot / 32.0) * 32.0, floor(slot / 32.0)) * 16.0;
   vec2 uv = (tile + vec2(vUv.x * 15.0 + 0.5, (1.0 - vUv.y) * 15.0 + 0.5)) / 512.0;
   vec4 tex = texture(uAtlas, uv);
-  // Subtle vanilla directional face shading on top of baked AO (vShade).
-  float dirLight = vNormal.y > 0.5 ? 1.0 : (vNormal.y < -0.5 ? 0.58 : (abs(vNormal.z) > 0.5 ? 0.84 : 0.72));
   float fog = clamp((vDist - uFogNear) / (uFogFar - uFogNear), 0.0, 1.0);
-  vec3 base = tex.rgb * (vShade * mix(0.92, 1.04, dirLight)) * uLight;
-  // Subtle sky-blue tint in cool shadows on upward/horizontal faces.
-  base += vec3(0.015, 0.028, 0.05) * max(vNormal.y, 0.0) * (1.0 - vShade * 0.5);
+  vec3 base = tex.rgb * vShade * lightColor(vSky * uDay, vBlk);
   outColor = vec4(mix(base, uFog, fog * fog), 1.0);
 }`;
 
@@ -1023,12 +1385,14 @@ uniform sampler2D uAtlas;
 uniform vec3 uFog;
 uniform float uFogNear;
 uniform float uFogFar;
-uniform vec3 uLight;
-in vec3 vNormal;
+uniform float uDay;
+${LIGHT_GLSL}
 in float vDist;
 in vec2 vUv;
 flat in float vTex;
 in float vShade;
+in float vSky;
+in float vBlk;
 in vec3 vWorld;
 out vec4 outColor;
 void main() {
@@ -1037,9 +1401,8 @@ void main() {
   vec2 uv = (tile + vec2(vUv.x * 15.0 + 0.5, (1.0 - vUv.y) * 15.0 + 0.5)) / 512.0;
   vec4 tex = texture(uAtlas, uv);
   if (tex.a < 0.5) discard;
-  float dirLight = vNormal.y > 0.5 ? 1.0 : (vNormal.y < -0.5 ? 0.65 : (abs(vNormal.z) > 0.5 ? 0.88 : 0.78));
   float fog = clamp((vDist - uFogNear) / (uFogFar - uFogNear), 0.0, 1.0);
-  vec3 base = tex.rgb * (vShade * mix(0.92, 1.04, dirLight)) * uLight;
+  vec3 base = tex.rgb * vShade * lightColor(vSky * uDay, vBlk);
   outColor = vec4(mix(base, uFog, fog * fog), 1.0);
 }`;
 
@@ -1049,14 +1412,16 @@ uniform sampler2D uAtlas;
 uniform vec3 uFog;
 uniform float uFogNear;
 uniform float uFogFar;
-uniform vec3 uLight;
+uniform float uDay;
+${LIGHT_GLSL}
 uniform vec3 uEye;
 uniform float uTime;
-in vec3 vNormal;
 in float vDist;
 in vec2 vUv;
 flat in float vTex;
 in float vShade;
+in float vSky;
+in float vBlk;
 in vec3 vWorld;
 out vec4 outColor;
 void main() {
@@ -1067,12 +1432,14 @@ void main() {
   vec2 uv = (tile + vec2(vUv.x * 14.0 + 1.0, (1.0 - vUv.y) * 14.0 + 1.0)) / 512.0;
   vec4 tex = texture(uAtlas, uv);
   float shimmer = 0.96 + 0.04 * sin(uTime * 1.8 + vWorld.x * 1.3 + vWorld.z * 1.1);
+  // the normal comes from the screen-space derivatives of the flat surface
+  vec3 nrm = normalize(cross(dFdx(vWorld), dFdy(vWorld)));
   vec3 viewDir = normalize(uEye - vWorld);
-  float fresnel = pow(1.0 - max(dot(normalize(vNormal), viewDir), 0.0), 3.0);
+  float fresnel = pow(1.0 - max(dot(nrm, viewDir), 0.0), 3.0);
   float fog = clamp((vDist - uFogNear) / (uFogFar - uFogNear), 0.0, 1.0);
-  vec3 base = tex.rgb * vShade * uLight * shimmer;
+  vec3 base = tex.rgb * vShade * lightColor(vSky * uDay, vBlk) * shimmer;
   base = mix(base, uFog * 1.04, fresnel * 0.22);
-  outColor = vec4(mix(base, uFog, fog * fog), clamp(tex.a * 0.72 + fresnel * 0.12, 0.0, 0.9));
+  outColor = vec4(mix(base, uFog, fog * fog), clamp(tex.a * 0.78 + fresnel * 0.12, 0.0, 0.9));
 }`;
 
 function compile(type, source) {
@@ -1092,8 +1459,9 @@ function makeProgram(fragment, uniforms) {
   gl.bindAttribLocation(program, 0, 'aPos');
   gl.bindAttribLocation(program, 1, 'aUv');
   gl.bindAttribLocation(program, 2, 'aTex');
-  gl.bindAttribLocation(program, 3, 'aNormal');
-  gl.bindAttribLocation(program, 4, 'aShade');
+  gl.bindAttribLocation(program, 3, 'aShade');
+  gl.bindAttribLocation(program, 4, 'aSky');
+  gl.bindAttribLocation(program, 5, 'aBlk');
   gl.linkProgram(program);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
     throw new Error(gl.getProgramInfoLog(program) || 'link failed');
@@ -1103,14 +1471,15 @@ function makeProgram(fragment, uniforms) {
     aPos: gl.getAttribLocation(program, 'aPos'),
     aUv: gl.getAttribLocation(program, 'aUv'),
     aTex: gl.getAttribLocation(program, 'aTex'),
-    aNormal: gl.getAttribLocation(program, 'aNormal'),
     aShade: gl.getAttribLocation(program, 'aShade'),
+    aSky: gl.getAttribLocation(program, 'aSky'),
+    aBlk: gl.getAttribLocation(program, 'aBlk'),
     uViewProj: gl.getUniformLocation(program, 'uViewProj'),
     uEye: gl.getUniformLocation(program, 'uEye'),
     uFog: gl.getUniformLocation(program, 'uFog'),
     uFogNear: gl.getUniformLocation(program, 'uFogNear'),
     uFogFar: gl.getUniformLocation(program, 'uFogFar'),
-    uLight: gl.getUniformLocation(program, 'uLight'),
+    uDay: gl.getUniformLocation(program, 'uDay'),
     uAtlas: gl.getUniformLocation(program, 'uAtlas'),
   };
   for (const name of uniforms || []) {
@@ -1198,18 +1567,6 @@ void main() {
   float sunSide = max(dot(normalize(vec3(dir.x, 0.0, dir.z)), normalize(vec3(uSun.x, 0.0, uSun.z))), 0.0);
   base = mix(base, vec3(0.95, 0.45, 0.22), twilight * pow(sunSide, 2.0) * 0.65);
 
-  // Vanilla square sun & subtle warm halo.
-  float sunBox = squareDisc(dir, uSun, 0.085);
-  float sunGlow = pow(max(dot(dir, uSun), 0.0), 12.0) * day * 0.22;
-  base += vec3(1.0, 0.88, 0.55) * sunGlow;
-  base = mix(base, vec3(1.0, 0.98, 0.82), sunBox * day);
-
-  // Vanilla square moon & soft blue glow.
-  float moonBox = squareDisc(dir, uMoon, 0.068);
-  float moonGlow = pow(max(dot(dir, uMoon), 0.0), 36.0) * uNight * 0.20;
-  base += vec3(0.55, 0.68, 0.92) * moonGlow;
-  base = mix(base, vec3(0.88, 0.92, 1.0), moonBox * uNight);
-
   // Crisp pinpoint stars on a 3D spherical grid, only at night.
   if (uNight > 0.55 && dir.y > 0.04) {
     vec3 sd = normalize(dir);
@@ -1223,17 +1580,6 @@ void main() {
       float fade = smoothstep(0.04, 0.22, dir.y) * smoothstep(0.55, 0.9, uNight);
       base += vec3(0.95, 0.97, 1.0) * star * twinkle * fade;
     }
-  }
-
-  // Soft overhead clouds, fading cleanly well before the horizon.
-  if (dir.y > 0.14) {
-    vec2 uv = (dir.xz / dir.y) * 0.75 + vec2(uTime * 0.015, 0.0);
-    float c1 = valueNoise(uv);
-    float c2 = valueNoise(uv * 2.0 + 11.7);
-    float cloud = smoothstep(0.58, 0.76, c1 * 0.72 + c2 * 0.28);
-    float distFade = smoothstep(0.14, 0.45, dir.y);
-    vec3 cloudCol = mix(vec3(0.12, 0.15, 0.24), vec3(0.97, 0.98, 1.0), day);
-    base = mix(base, cloudCol, cloud * distFade * (0.72 * day + 0.18 * uNight));
   }
 
   outColor = vec4(base, 1.0);
@@ -1342,6 +1688,154 @@ try {
   showError('WebGL2 is required: ' + e.message);
 }
 
+// ---- sky sprites: the real sun.png / moon_phases.png on world-space quads,
+//      and the vanilla cloud layer as a texture plane at y=192
+const SKYSPRITE_VERTEX = `#version 300 es
+in vec2 aCorner;
+uniform mat4 uViewProj;
+uniform vec3 uCenter;
+uniform vec3 uRight;
+uniform vec3 uUp;
+uniform float uSize;
+out vec2 vUv;
+void main() {
+  vec3 world = uCenter + (aCorner.x * uRight + aCorner.y * uUp) * uSize;
+  vUv = aCorner * 0.5 + 0.5;
+  gl_Position = uViewProj * vec4(world, 1.0);
+}`;
+
+const SKYSPRITE_FRAGMENT = `#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+uniform vec4 uTile;
+in vec2 vUv;
+out vec4 outColor;
+void main() {
+  outColor = texture(uTex, uTile.xy + vUv * uTile.zw);
+}`;
+
+const CLOUD_VERTEX = `#version 300 es
+in vec2 aXZ;
+uniform mat4 uViewProj;
+uniform vec3 uEye;
+uniform float uY;
+out vec2 vUv;
+out float vDist;
+void main() {
+  vec3 world = vec3(aXZ.x, uY, aXZ.y);
+  vUv = aXZ / 3072.0;
+  vDist = length(world - uEye);
+  gl_Position = uViewProj * vec4(world, 1.0);
+}`;
+
+const CLOUD_FRAGMENT = `#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+uniform float uDay;
+uniform float uScroll;
+uniform vec3 uFog;
+uniform float uFogNear;
+uniform float uFogFar;
+in vec2 vUv;
+in float vDist;
+out vec4 outColor;
+void main() {
+  vec4 tex = texture(uTex, vec2(vUv.x - uScroll, vUv.y));
+  if (tex.a < 0.05) discard;
+  float fog = clamp((vDist - uFogNear) / (uFogFar - uFogNear), 0.0, 1.0);
+  vec3 col = mix(vec3(0.30, 0.33, 0.44), vec3(1.0), uDay);
+  outColor = vec4(mix(col, uFog, fog * fog), tex.a * 0.8);
+}`;
+
+const skyTextures = { sun: null, moon: null, clouds: null };
+let skySpriteProgram = null;
+let cloudProgram = null;
+let cloudVao = null;
+let cloudVbo = null;
+
+function loadSkyTexture(url, repeat) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, repeat ? gl.REPEAT : gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, repeat ? gl.REPEAT : gl.CLAMP_TO_EDGE);
+  const img = new Image();
+  img.onload = () => {
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+  };
+  img.src = url;
+  return tex;
+}
+
+function setupSkyExtras() {
+  if (!gl) return;
+  skyTextures.sun = loadSkyTexture('/assets/environment/sun.png', false);
+  skyTextures.moon = loadSkyTexture('/assets/environment/moon_phases.png', false);
+  skyTextures.clouds = loadSkyTexture('/assets/environment/clouds.png', true);
+
+  skySpriteProgram = (() => {
+    const program = gl.createProgram();
+    gl.attachShader(program, compile(gl.VERTEX_SHADER, SKYSPRITE_VERTEX));
+    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, SKYSPRITE_FRAGMENT));
+    gl.bindAttribLocation(program, 0, 'aCorner');
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(program) || 'sky sprite link failed');
+    }
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    return {
+      program, vao,
+      uViewProj: gl.getUniformLocation(program, 'uViewProj'),
+      uCenter: gl.getUniformLocation(program, 'uCenter'),
+      uRight: gl.getUniformLocation(program, 'uRight'),
+      uUp: gl.getUniformLocation(program, 'uUp'),
+      uSize: gl.getUniformLocation(program, 'uSize'),
+      uTex: gl.getUniformLocation(program, 'uTex'),
+      uTile: gl.getUniformLocation(program, 'uTile'),
+    };
+  })();
+
+  cloudProgram = (() => {
+    const program = gl.createProgram();
+    gl.attachShader(program, compile(gl.VERTEX_SHADER, CLOUD_VERTEX));
+    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, CLOUD_FRAGMENT));
+    gl.bindAttribLocation(program, 0, 'aXZ');
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(program) || 'cloud link failed');
+    }
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    return {
+      program, vao, vbo: buffer,
+      uViewProj: gl.getUniformLocation(program, 'uViewProj'),
+      uEye: gl.getUniformLocation(program, 'uEye'),
+      uY: gl.getUniformLocation(program, 'uY'),
+      uTex: gl.getUniformLocation(program, 'uTex'),
+      uDay: gl.getUniformLocation(program, 'uDay'),
+      uScroll: gl.getUniformLocation(program, 'uScroll'),
+      uFog: gl.getUniformLocation(program, 'uFog'),
+      uFogNear: gl.getUniformLocation(program, 'uFogNear'),
+      uFogFar: gl.getUniformLocation(program, 'uFogFar'),
+    };
+  })();
+}
+
 const meshes = new Map();
 
 function upload(vertices) {
@@ -1351,7 +1845,7 @@ function upload(vertices) {
   gl.bindVertexArray(vao);
   gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
   gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
-  const stride = 10 * 4;
+  const stride = 9 * 4;
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
   gl.enableVertexAttribArray(1);
@@ -1359,11 +1853,13 @@ function upload(vertices) {
   gl.enableVertexAttribArray(2);
   gl.vertexAttribPointer(2, 1, gl.FLOAT, false, stride, 5 * 4);
   gl.enableVertexAttribArray(3);
-  gl.vertexAttribPointer(3, 3, gl.FLOAT, false, stride, 6 * 4);
+  gl.vertexAttribPointer(3, 1, gl.FLOAT, false, stride, 6 * 4);
   gl.enableVertexAttribArray(4);
-  gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 9 * 4);
+  gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 7 * 4);
+  gl.enableVertexAttribArray(5);
+  gl.vertexAttribPointer(5, 1, gl.FLOAT, false, stride, 8 * 4);
   gl.bindVertexArray(null);
-  return { vao, vbo, count: vertices.length / 10 };
+  return { vao, vbo, count: vertices.length / 9 };
 }
 
 function buildMesh(cx, cz) {
@@ -1629,6 +2125,8 @@ function onState(message) {
   player.entities = message.entities || [];
   player.players = message.players || [];
   player.time = p.time ?? 0;
+  player.worldAge = p.world_age ?? (player.worldAge || 0);
+  player.digging = Array.isArray(p.digging) ? p.digging : null;
   player.xpLevel = p.xp_level ?? 0;
   player.entityId = p.entity_id ?? null;
   player.received = true;
@@ -2005,6 +2503,7 @@ const FACE_OFFSET = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [
 function doDig() {
   const hit = targetBlock || raycast();
   if (!hit) return;
+  handSwingAt = performance.now();
   net.send({ t: 'break', x: hit.x, y: hit.y, z: hit.z });
   // optimistic update so the world feels instant; the server echo confirms it
   setBlock(hit.x, hit.y, hit.z, blocks.airState);
@@ -2340,6 +2839,9 @@ function updateDebug() {
 
 // ------------------------------------------------------------------ main loop
 let lastFrame = performance.now();
+let walkPhase = 0;
+let bobAmt = 0;
+let lastBobPos = null;
 
 function frame(now) {
   const dt = Math.min(0.05, (now - lastFrame) / 1000);
@@ -2374,6 +2876,32 @@ function frame(now) {
   }
   const eyeHeight = player.pos.y - player.eye.y > 0 ? player.pos.y - player.eye.y : 1.62;
   view.eye = [view.smoothPlayer.x, view.smoothPlayer.y + eyeHeight, view.smoothPlayer.z];
+
+  // --- vanilla-style view bobbing while walking
+  {
+    const bp = player.pos;
+    if (lastBobPos) {
+      const speed = Math.min(Math.hypot(bp.x - lastBobPos.x, bp.z - lastBobPos.z) / Math.max(dt, 0.001), 8);
+      walkPhase += dt * (2.0 + speed * 1.7);
+      const targetAmt = speed > 0.4 ? Math.min(1, speed / 4.3) : 0;
+      bobAmt += (targetAmt - bobAmt) * Math.min(1, dt * 7);
+    }
+    lastBobPos = { x: bp.x, z: bp.z };
+    if (!topDown.on && bobAmt > 0.01) {
+      const sway = Math.sin(walkPhase) * 0.032 * bobAmt;
+      const dip = -Math.abs(Math.cos(walkPhase)) * 0.045 * bobAmt;
+      const right = [Math.cos((view.yaw * Math.PI) / 180), 0, -Math.sin((view.yaw * Math.PI) / 180)];
+      view.eye[0] += right[0] * sway;
+      view.eye[2] += right[2] * sway;
+      view.eye[1] += dip;
+      bobX = sway * 0.6;
+      bobY = dip * 0.5;
+    } else {
+      bobX = 0;
+      bobY = 0;
+    }
+  }
+
   if (topDown.on) {
     const sp = view.smoothPlayer;
     const el = (topDown.elevation * Math.PI) / 180;
@@ -2413,12 +2941,15 @@ let lastInputAt = 0;
 // ------------------------------------------------------------- sky + world time
 // The world clock arrives via the server's UpdateTime; it maps to a
 // day/night factor and to the sun/moon directions used by the sky shader.
+// Vanilla's clock: 0 = 06:00 sunrise, 6000 noon, 12000 sunset, 18000 midnight.
 function computeDayNight() {
   const t = ((player.time || 0) % 24000 + 24000) % 24000;
-  const ang = ((t - 12000) / 24000) * Math.PI * 2;
-  const day = Math.max(0.10, 0.5 + 0.5 * Math.cos(ang));
-  const uSun = norm3([Math.sin(ang) * 0.55, Math.cos(ang) + 0.25, 0.45]);
-  const uMoon = norm3([-uSun[0], Math.max(0.25, -uSun[1]), -uSun[2]]);
+  const ang = (t / 24000) * Math.PI * 2;
+  const elevation = Math.sin(ang);
+  const day = clamp(0.5 + elevation * 1.2, 0.18, 1);
+  // the sun rises in the east (+x) and sets in the west (−x)
+  const uSun = norm3([Math.cos(ang), elevation, 0.12]);
+  const uMoon = norm3([-Math.cos(ang), -elevation, -0.12]);
   const fog = [
     0.05 + (0.62 - 0.05) * day,
     0.06 + (0.75 - 0.06) * day,
@@ -2437,6 +2968,59 @@ function norm3(v) {
   return [v[0] / len, v[1] / len, v[2] / len];
 }
 
+function cross3(a, b) {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+}
+
+// ---------------------------------------------------------------- mob lighting
+// Entities have no baked vertex light, so we probe: sky exposure is a column
+// scan, block light is the brightest emitter within reach (distance-faded).
+// Cached per entity for 300 ms — entities move slowly, and this runs per frame.
+const entityLightCache = new Map();
+
+function skyExposure(x, y, z) {
+  const bx = Math.floor(x), bz = Math.floor(z);
+  const top = Math.min(world.minY + world.height, Math.floor(y) + 40);
+  for (let yy = Math.floor(y); yy < top; yy++) {
+    const s = blockAt(bx, yy, bz);
+    if (s < 0) return 15;
+    if (isOpaqueCube(s)) return 0;
+  }
+  return 15;
+}
+
+function entityLightAt(x, y, z) {
+  const sky = skyExposure(x, y, z);
+  let blk = 0;
+  const bx = Math.floor(x), by = Math.floor(y), bz = Math.floor(z);
+  for (let dy = -3; dy <= 3 && blk < 14; dy++) {
+    for (let dz = -5; dz <= 5 && blk < 14; dz++) {
+      for (let dx = -5; dx <= 5 && blk < 14; dx++) {
+        const s = blockAt(bx + dx, by + dy, bz + dz);
+        if (s < 0) continue;
+        const g = STATE.glow[s];
+        if (g) blk = Math.max(blk, g - (Math.abs(dx) + Math.abs(dy) + Math.abs(dz)));
+      }
+    }
+  }
+  return [sky, Math.max(0, blk)];
+}
+
+function entityLightCached(entity, day) {
+  const now = performance.now();
+  const hit = entityLightCache.get(entity.id);
+  if (hit && now - hit.at < 300) return hit.color;
+  const [ex, ey, ez] = entity.pos;
+  const [sky, blk] = lightEnabled ? entityLightAt(ex, ey, ez) : [15, 0];
+  const color = lightMix((sky / 15) * day, blk / 15);
+  entityLightCache.set(entity.id, { at: now, color });
+  return color;
+}
+
 
 function draw() {
   const width = canvas.clientWidth, height = canvas.clientHeight;
@@ -2446,9 +3030,18 @@ function draw() {
   }
   gl.viewport(0, 0, width, height);
 
-  // --- sky (drawn first, depth off)
+  // --- environment: day/night, and what the camera is sitting in
   const dn = computeDayNight();
-  view.fog = dn.fog;
+  const eyeCell = blockAt(Math.floor(view.eye[0]), Math.floor(view.eye[1]), Math.floor(view.eye[2]));
+  const inWater = eyeCell >= 0 && (stateFlags(eyeCell) & FLAG_WATER) !== 0;
+  const inLava = eyeCell >= 0 && stateName(eyeCell) === 'lava';
+  if (inLava) {
+    view.fog = [0.5, 0.14, 0.02];
+  } else if (inWater) {
+    view.fog = [0.03, 0.09, 0.22 * (0.4 + 0.6 * dn.day)];
+  } else {
+    view.fog = dn.fog;
+  }
   gl.clearColor(view.fog[0], view.fog[1], view.fog[2], 1);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   gl.enable(gl.DEPTH_TEST);
@@ -2459,7 +3052,10 @@ function draw() {
   if (!solidProgram) return;
 
   const eye = view.eye;
-  const forward = forwardVector(view.yaw, view.pitch);
+  // clamp away from exactly straight down/up: lookAt degenerates when the
+  // forward vector is antiparallel to the up vector (pitch ±90)
+  const clampedPitch = clamp(view.pitch, -89.9, 89.9);
+  const forward = forwardVector(view.yaw, clampedPitch);
   const eyeArr = [eye[0], eye[1], eye[2]];
   const viewMatrix = topDown.on
     ? lookAt(eyeArr, view.target, [0, 1, 0])
@@ -2469,17 +3065,17 @@ function draw() {
   const projMatrix = perspective((view.fov * Math.PI) / 180, width / height, 0.2, 320);
   const viewProj = multiply(projMatrix, viewMatrix);
 
-  const fogFar = view.renderDistance * 16;
+  // vanilla fog: kicks in around 70% of the render distance, dense when the
+  // camera is inside a liquid
+  const fogFar = inLava ? 3.2 : inWater ? 22 : view.renderDistance * 16 * 0.98;
+  const fogNear = inLava || inWater ? 0 : fogFar * 0.72;
+  const cullFar = view.renderDistance * 16 + 24;
   const planes = frustumPlanes(viewProj);
 
   if (skyProgram) {
     const f = forwardVector(view.yaw, view.pitch);
     const right = [Math.cos((view.yaw * Math.PI) / 180), 0, -Math.sin((view.yaw * Math.PI) / 180)];
-    let up = [
-      right[1] * f[2] - right[2] * f[1],
-      right[2] * f[0] - right[0] * f[2],
-      right[0] * f[1] - right[1] * f[0],
-    ];
+    let up = cross3(right, f);
     const upLen = Math.hypot(...up) || 1;
     up = up.map((v) => -v / upLen);
     gl.useProgram(skyProgram.program);
@@ -2501,6 +3097,43 @@ function draw() {
     gl.depthMask(true);
   }
 
+  // --- the game's own sun and moon quads, up in the sky
+  if (skySpriteProgram && !inLava) {
+    gl.useProgram(skySpriteProgram.program);
+    gl.uniformMatrix4fv(skySpriteProgram.uViewProj, false, viewProj);
+    gl.uniform1i(skySpriteProgram.uTex, 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.depthMask(false);
+    gl.disable(gl.DEPTH_TEST);
+    // additive blend so the sprites' transparent texels disappear into the
+    // sky instead of rendering black, and the discs glow like vanilla
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    gl.bindVertexArray(skySpriteProgram.vao);
+    const drawSprite = (dir, tex, tile, size) => {
+      if (!tex) return;
+      const center = [eye[0] + dir[0] * 100, eye[1] + dir[1] * 100, eye[2] + dir[2] * 100];
+      const up = norm3([-dir[1], dir[0], 0]);
+      const right = norm3(cross3(dir, up));
+      gl.uniform3f(skySpriteProgram.uCenter, center[0], center[1], center[2]);
+      gl.uniform3f(skySpriteProgram.uRight, right[0], right[1], right[2]);
+      gl.uniform3f(skySpriteProgram.uUp, up[0], up[1], up[2]);
+      gl.uniform1f(skySpriteProgram.uSize, size);
+      gl.uniform4f(skySpriteProgram.uTile, tile[0], tile[1], tile[2], tile[3]);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    };
+    // vanilla sun: 30 units across at 100 out; moon a touch smaller
+    drawSprite(dn.uSun, skyTextures.sun, [0, 0, 1, 1], 30);
+    const dayIndex = Math.floor((player.worldAge ?? 0) / 24000);
+    const phase = ((dayIndex % 8) + 8) % 8;
+    drawSprite(dn.uMoon, skyTextures.moon, [(phase % 4) * 0.25, Math.floor(phase / 4) * 0.5, 0.25, 0.5], 20);
+    gl.bindVertexArray(null);
+    gl.disable(gl.BLEND);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+  }
+
   if (atlasDirty) { buildAtlasGL(); atlasDirty = false; }
 
   const drawChunks = (program, part) => {
@@ -2508,9 +3141,9 @@ function draw() {
     gl.uniformMatrix4fv(program.uViewProj, false, viewProj);
     gl.uniform3f(program.uEye, eye[0], eye[1], eye[2]);
     gl.uniform3f(program.uFog, view.fog[0], view.fog[1], view.fog[2]);
-    gl.uniform1f(program.uFogNear, fogFar * 0.45);
+    gl.uniform1f(program.uFogNear, fogNear);
     gl.uniform1f(program.uFogFar, fogFar);
-    gl.uniform3f(program.uLight, dn.light[0], dn.light[1], dn.light[2]);
+    gl.uniform1f(program.uDay, dn.day);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, atlasTexture);
     gl.uniform1i(program.uAtlas, 0);
@@ -2520,7 +3153,7 @@ function draw() {
       if (!p) continue;
       const minX = mesh.cx * 16, minZ = mesh.cz * 16;
       const dx = minX + 8 - eye[0], dz = minZ + 8 - eye[2];
-      if (dx * dx + dz * dz > (fogFar + 24) * (fogFar + 24)) continue;
+      if (dx * dx + dz * dz > cullFar * cullFar) continue;
       if (!boxVisible(planes, minX, world.minY, minZ, minX + 16, world.minY + world.height, minZ + 16)) continue;
       gl.bindVertexArray(p.vao);
       gl.drawArrays(gl.TRIANGLES, 0, p.count);
@@ -2540,10 +3173,347 @@ function draw() {
     gl.disable(gl.BLEND);
   }
 
-  // --- entities: textured mobs and players, drawn with the solid program
+  // --- the vanilla cloud layer: the game's clouds.png drifting west
+  if (cloudProgram && skyTextures.clouds && !inLava) {
+    gl.useProgram(cloudProgram.program);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+    gl.uniformMatrix4fv(cloudProgram.uViewProj, false, viewProj);
+    gl.uniform3f(cloudProgram.uEye, eye[0], eye[1], eye[2]);
+    gl.uniform1f(cloudProgram.uY, 192);
+    gl.uniform1f(cloudProgram.uDay, dn.day);
+    gl.uniform1f(cloudProgram.uScroll, (performance.now() / 1000) * 0.6 / 3072);
+    gl.uniform3f(cloudProgram.uFog, view.fog[0], view.fog[1], view.fog[2]);
+    gl.uniform1f(cloudProgram.uFogNear, fogNear);
+    gl.uniform1f(cloudProgram.uFogFar, fogFar);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, skyTextures.clouds);
+    gl.uniform1i(cloudProgram.uTex, 0);
+    const half = fogFar + 512;
+    const px = eye[0], pz = eye[2];
+    gl.bindVertexArray(cloudProgram.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, cloudProgram.vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+      px - half, pz - half, px + half, pz - half, px + half, pz + half,
+      px - half, pz - half, px + half, pz + half, px - half, pz + half,
+    ]), gl.DYNAMIC_DRAW);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    gl.bindVertexArray(null);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+  }
+
+  // --- block-break cracks on whatever the bot is digging
+  if (alphaProgram && player.digging && !topDown.on) {
+    drawCracks(viewProj, dn, eye);
+  }
+
+  // --- entities: textured mobs and players, lit by their local light
   drawEntities(solidProgram, viewProj, eye, dn);
 
   drawBlockOutline(viewProj);
+
+  // --- first-person held block (clears depth, so it must come last)
+  if (!topDown.on) drawHand(dn);
+}
+
+/// The destroy-stage overlay on the block being dug.  The official atlas has
+/// no destroy_stage tiles, so we generate a faithful 10-stage crack strip on
+/// a canvas once (deterministic, progressive like the game's) and draw it
+/// slightly inflated over the block with a tiny dedicated shader.
+let crackTex = null;
+let crackProgram = null;
+let crackVao = null;
+let crackVbo = null;
+
+function makeCrackTexture() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 160;
+  canvas.height = 16;
+  const ctx = canvas.getContext('2d');
+  const img = ctx.createImageData(160, 16);
+  // deterministic RNG so every run builds the same progressive cracks
+  let seed = 987654321;
+  const rand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  const put = (px, py) => {
+    const xi = Math.floor(px), yi = Math.floor(py);
+    if (xi < 0 || xi > 15 || yi < 0 || yi > 15) return;
+    const o = (yi * 160 + xi) * 4;
+    img.data[o] = 12;
+    img.data[o + 1] = 12;
+    img.data[o + 2] = 12;
+    img.data[o + 3] = 215;
+  };
+  const segments = [];
+  for (let s = 0; s < 10; s++) {
+    // three more crack arms per stage, accumulating like the game's overlay
+    for (let c = 0; c < 3; c++) {
+      let x = 3 + rand() * 10, y = 3 + rand() * 10;
+      let angle = rand() * Math.PI * 2;
+      const pts = [[x, y]];
+      const len = 3 + rand() * 7;
+      for (let i = 0; i < len; i++) {
+        angle += (rand() - 0.5) * 1.5;
+        x += Math.cos(angle);
+        y += Math.sin(angle);
+        if (x < 0 || x > 15 || y < 0 || y > 15) break;
+        pts.push([x, y]);
+      }
+      segments.push(pts);
+    }
+    for (const pts of segments) {
+      for (let i = 1; i < pts.length; i++) {
+        const [x0, y0] = pts[i - 1], [x1, y1] = pts[i];
+        const steps = Math.ceil(Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0)) * 2);
+        for (let t = 0; t <= steps; t++) {
+          put(x0 + ((x1 - x0) * t) / steps, y0 + ((y1 - y0) * t) / steps);
+        }
+      }
+    }
+    ctx.putImageData(img, s * 16, 0, 0, 0, 16, 16);
+  }
+  crackTex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, crackTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+}
+
+function ensureCrackProgram() {
+  const program = gl.createProgram();
+  gl.attachShader(program, compile(gl.VERTEX_SHADER, `#version 300 es
+in vec3 aPos;
+in vec2 aUv;
+in float aBright;
+uniform mat4 uViewProj;
+out vec2 vUv;
+out float vBright;
+void main() {
+  vUv = aUv;
+  vBright = aBright;
+  gl_Position = uViewProj * vec4(aPos, 1.0);
+}`));
+  gl.attachShader(program, compile(gl.FRAGMENT_SHADER, `#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+in vec2 vUv;
+in float vBright;
+out vec4 outColor;
+void main() {
+  vec4 tex = texture(uTex, vUv);
+  if (tex.a < 0.05) discard;
+  outColor = vec4(vec3(vBright), tex.a);
+}`));
+  gl.bindAttribLocation(program, 0, 'aPos');
+  gl.bindAttribLocation(program, 1, 'aUv');
+  gl.bindAttribLocation(program, 2, 'aBright');
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    throw new Error(gl.getProgramInfoLog(program) || 'crack link failed');
+  }
+  crackVao = gl.createVertexArray();
+  gl.bindVertexArray(crackVao);
+  crackVbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, crackVbo);
+  const stride = 6 * 4;
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 2, gl.FLOAT, false, stride, 12);
+  gl.enableVertexAttribArray(2);
+  gl.vertexAttribPointer(2, 1, gl.FLOAT, false, stride, 20);
+  gl.bindVertexArray(null);
+  crackProgram = {
+    program, vao: crackVao,
+    uViewProj: gl.getUniformLocation(program, 'uViewProj'),
+    uTex: gl.getUniformLocation(program, 'uTex'),
+  };
+}
+
+function drawCracks(viewProj, dn, eye) {
+  const [dx, dy, dz, progress] = player.digging;
+  if (!(progress >= 0) || progress >= 1) return;
+  const stage = Math.max(0, Math.min(9, Math.floor(progress * 10)));
+  if (!crackTex) makeCrackTexture();
+  if (!crackProgram) ensureCrackProgram();
+
+  const [sky, blk] = lightEnabled
+    ? entityLightAt(dx + 0.5, dy + 0.5, dz + 0.5)
+    : [15, 0];
+  const lc = lightMix((sky / 15) * dn.day, blk / 15);
+  const bright = (lc[0] + lc[1] + lc[2]) / 3;
+
+  const grow = 0.0016;
+  const verts = [];
+  for (let fi = 0; fi < 6; fi++) {
+    const f = FACES[fi];
+    for (let k = 0; k < 6; k++) {
+      const c = f.v[QUAD_ORDER[k]];
+      const u = faceUv(f.axis, c);
+      verts.push(
+        dx + (c[0] ? 1 + grow : -grow),
+        dy + (c[1] ? 1 + grow : -grow),
+        dz + (c[2] ? 1 + grow : -grow),
+        (stage * 16 + 0.5 + u[0] * 15) / 160, (0.5 + u[1] * 15) / 16,
+        bright,
+      );
+    }
+  }
+
+  gl.useProgram(crackProgram.program);
+  gl.uniformMatrix4fv(crackProgram.uViewProj, false, viewProj);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, crackTex);
+  gl.uniform1i(crackProgram.uTex, 0);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.enable(gl.POLYGON_OFFSET_FILL);
+  gl.polygonOffset(-2, -2);
+  gl.bindVertexArray(crackProgram.vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, crackProgram.vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.DYNAMIC_DRAW);
+  gl.drawArrays(gl.TRIANGLES, 0, verts.length / 6);
+  gl.bindVertexArray(null);
+  gl.disable(gl.POLYGON_OFFSET_FILL);
+  gl.disable(gl.BLEND);
+}
+
+/// The first-person held block: a small rotated cube bottom-right of the
+/// screen, drawn in NDC after a depth clear so it always sits over the world,
+/// with the vanilla dig swing and the same walk bob as the camera.
+const HAND_VERTEX = `#version 300 es
+in vec3 aPos;
+in vec2 aUv;
+in float aTex;
+in float aShade;
+out vec2 vUv;
+flat out float vTex;
+out float vShade;
+void main() {
+  vUv = aUv;
+  vTex = aTex;
+  vShade = aShade;
+  gl_Position = vec4(aPos, 1.0);
+}`;
+
+const HAND_FRAGMENT = `#version 300 es
+precision highp float;
+uniform sampler2D uAtlas;
+uniform float uBright;
+in vec2 vUv;
+flat in float vTex;
+in float vShade;
+out vec4 outColor;
+void main() {
+  float slot = floor(vTex + 0.5);
+  vec2 tile = vec2(slot - floor(slot / 32.0) * 32.0, floor(slot / 32.0)) * 16.0;
+  vec2 uv = (tile + vec2(vUv.x * 15.0 + 0.5, (1.0 - vUv.y) * 15.0 + 0.5)) / 512.0;
+  vec4 tex = texture(uAtlas, uv);
+  outColor = vec4(tex.rgb * vShade * uBright, 1.0);
+}`;
+
+let handProgram = null;
+let handVao = null;
+let handVbo = null;
+let handSwingAt = -1e9;
+let bobX = 0, bobY = 0;
+
+function ensureHandProgram() {
+  const program = gl.createProgram();
+  gl.attachShader(program, compile(gl.VERTEX_SHADER, HAND_VERTEX));
+  gl.attachShader(program, compile(gl.FRAGMENT_SHADER, HAND_FRAGMENT));
+  gl.bindAttribLocation(program, 0, 'aPos');
+  gl.bindAttribLocation(program, 1, 'aUv');
+  gl.bindAttribLocation(program, 2, 'aTex');
+  gl.bindAttribLocation(program, 3, 'aShade');
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    throw new Error(gl.getProgramInfoLog(program) || 'hand link failed');
+  }
+  handVao = gl.createVertexArray();
+  gl.bindVertexArray(handVao);
+  handVbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, handVbo);
+  const stride = 7 * 4;
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 2, gl.FLOAT, false, stride, 12);
+  gl.enableVertexAttribArray(2);
+  gl.vertexAttribPointer(2, 1, gl.FLOAT, false, stride, 20);
+  gl.enableVertexAttribArray(3);
+  gl.vertexAttribPointer(3, 1, gl.FLOAT, false, stride, 24);
+  gl.bindVertexArray(null);
+  handProgram = {
+    program, vao: handVao, vbo: handVbo,
+    uAtlas: gl.getUniformLocation(program, 'uAtlas'),
+    uBright: gl.getUniformLocation(program, 'uBright'),
+  };
+}
+
+function drawHand(dn) {
+  const stack = player.hotbar[heldSlot];
+  const name = slotNames[heldSlot] || itemNameOf(stack ? stack.id : 0);
+  if (!name || name === 'air' || (stack && !stack.count)) return;
+  if (!handProgram) ensureHandProgram();
+
+  const now = performance.now();
+  const swing = clamp((now - handSwingAt) / 300, 0, 1);
+  const dip = Math.sin(swing * Math.PI);
+  const aspect = canvas.height / canvas.width;
+  const size = 0.5;
+  const yawR = -0.5 - dip * 0.8;
+  const pitchR = 0.35 - dip * 0.55;
+  const cy = Math.cos(yawR), sy = Math.sin(yawR);
+  const cp = Math.cos(pitchR), sp = Math.sin(pitchR);
+  const ox = 0.54 * aspect - dip * 0.12 + bobX;
+  const oy = -0.5 - dip * 0.42 + bobY;
+
+  const [sky, blk] = lightEnabled
+    ? entityLightAt(view.eye[0], view.eye[1], view.eye[2])
+    : [15, 0];
+  const lc = lightMix((sky / 15) * dn.day, blk / 15);
+  const bright = (lc[0] + lc[1] + lc[2]) / 3;
+
+  const verts = [];
+  for (let fi = 0; fi < 6; fi++) {
+    const f = FACES[fi];
+    const slot = fi === 0 ? textureSlotFor(name, 'top') : fi === 1 ? textureSlotFor(name, 'bottom') : textureSlotFor(name, 'side');
+    for (let k = 0; k < 6; k++) {
+      const c = f.v[QUAD_ORDER[k]];
+      const lx = c[0] * 2 - 1, ly = c[1] * 2 - 1, lz = c[2] * 2 - 1;
+      // rotate around Y (yaw) then X (pitch), like the game's view model
+      const rx = lx * cy + lz * sy;
+      const rz = -lx * sy + lz * cy;
+      const ry = ly * cp - rz * sp;
+      const rz2 = ly * sp + rz * cp;
+      const u = faceUv(f.axis, c);
+      verts.push(
+        ox + rx * size * aspect,
+        oy + ry * size,
+        0.5,
+        u[0], u[1], slot, f.shade,
+      );
+    }
+  }
+
+  gl.clear(gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(handProgram.program);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, atlasTexture);
+  gl.uniform1i(handProgram.uAtlas, 0);
+  gl.uniform1f(handProgram.uBright, bright);
+  gl.bindVertexArray(handProgram.vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, handProgram.vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.DYNAMIC_DRAW);
+  gl.drawArrays(gl.TRIANGLES, 0, verts.length / 7);
+  gl.bindVertexArray(null);
 }
 
 /// The block the crosshair is on, cached once per frame (dig/place reuse it).
@@ -3049,7 +4019,6 @@ function drawEntities(program, viewProj, eye, dn) {
   gl.uniform3f(tp.uFog, view.fog[0], view.fog[1], view.fog[2]);
   gl.uniform1f(tp.uFogNear, 1e9);
   gl.uniform1f(tp.uFogFar, 1e9 + 1);
-  gl.uniform3f(tp.uLight, dn ? dn.light[0] : 1, dn ? dn.light[1] : 1, dn ? dn.light[2] : 1);
   gl.activeTexture(gl.TEXTURE0);
   gl.uniform1i(tp.uTex, 0);
   gl.bindVertexArray(mesh.vao);
@@ -3059,6 +4028,11 @@ function drawEntities(program, viewProj, eye, dn) {
     const [ex, ey, ez] = entity.pos;
     const dx = ex - eye[0], dz = ez - eye[2];
     if (dx * dx + dz * dz > 1600) continue;
+
+    // light each mob by its own cell, so cave mobs are dark and torch-lit
+    // ones glow warm (cached per entity for a few hundred ms)
+    const lc = entityLightCached(entity, dn ? dn.day : 1);
+    gl.uniform3f(tp.uLight, lc[0], lc[1], lc[2]);
 
     const url = entityTexUrl(entity);
     if (!url) continue;
@@ -3129,6 +4103,7 @@ buildHotbar();
 updateHotbar();
 loadOfficialAtlas();
 loadItemAtlas();
+setupSkyExtras();
 connect();
 requestAnimationFrame(frame);
 window.addEventListener('beforeunload', () => {
