@@ -307,6 +307,12 @@ pub enum Packet {
     },
     RemoveEntities(Vec<i32>),
     SetHeldItem(i8),
+    /// Entity equipment updates: `(slot_index, item_id, count)` where slot is
+    /// 0=main hand, 1=off hand, 2=boots, 3=leggings, 4=chestplate, 5=helmet.
+    SetEquipment {
+        entity_id: i32,
+        slots: Vec<(u8, i32, i8)>,
+    },
     SetContainerSlot {
         window_id: u8,
         state_id: i32,
@@ -385,6 +391,7 @@ impl Packet {
             Packet::EntityVelocity { .. } => "EntityVelocity",
             Packet::RemoveEntities(_) => "RemoveEntities",
             Packet::SetHeldItem(_) => "SetHeldItem",
+            Packet::SetEquipment { .. } => "SetEquipment",
             Packet::SetContainerSlot { .. } => "SetContainerSlot",
             Packet::WindowItems { .. } => "WindowItems",
             Packet::OpenScreen { .. } => "OpenScreen",
@@ -695,6 +702,20 @@ pub fn play_packet(id: i32, data: &[u8], section_count: usize) -> Result<Packet>
             Packet::RemoveEntities(ids)
         }
         clientbound::play::SET_HELD_ITEM => Packet::SetHeldItem(r.i8()?),
+        clientbound::play::SET_EQUIPMENT => {
+            let entity_id = r.varint()?;
+            let mut slots = Vec::new();
+            loop {
+                let raw = r.u8()?;
+                let slot = raw & 0x7F;
+                let (item_id, count) = read_slot(&mut r)?;
+                slots.push((slot, item_id, count));
+                if raw & 0x80 == 0 {
+                    break;
+                }
+            }
+            Packet::SetEquipment { entity_id, slots }
+        }
         clientbound::play::SET_CONTAINER_CONTENT => {
             let window_id = r.u8()?;
             let _state_id = r.varint()?;
@@ -969,6 +990,26 @@ mod tests {
         match play_packet(clientbound::play::PLAYER_INFO_UPDATE, &[0x01, 0x00], 24) {
             Ok(Packet::PlayerInfoUpdate(update)) => assert!(update.entries.is_empty()),
             other => panic!("expected PlayerInfoUpdate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_set_equipment_multiple_slots() {
+        let mut w = crate::buf::Writer::new();
+        w.varint(42)
+            .u8(5 | 0x80) // helmet, more follow
+            .bool(true)
+            .varint(782)
+            .i8(1)
+            .u8(0) // TAG_End (no NBT)
+            .u8(2) // boots, last entry
+            .bool(false);
+        match play_packet(clientbound::play::SET_EQUIPMENT, w.buf.as_slice(), 24) {
+            Ok(Packet::SetEquipment { entity_id, slots }) => {
+                assert_eq!(entity_id, 42);
+                assert_eq!(slots, vec![(5, 782, 1), (2, 0, 0)]);
+            }
+            other => panic!("expected SetEquipment, got {other:?}"),
         }
     }
 }
