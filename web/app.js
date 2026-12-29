@@ -687,6 +687,32 @@ const lightRegion = {
   sky: null, blk: null, opq: null, ext: null,
   cap: 0,
 };
+
+// Computed light regions cached per chunk (sky/blk/opq), keyed by the
+// signatures of the 3x3 chunk neighbourhood.  Re-meshing a chunk whose
+// neighbourhood is unchanged (bulk loads, edit re-meshes, walking back and
+// forth) restores the region with a memcpy instead of the full BFS.
+const lightCache = new Map();
+let lightCacheBytes = 0;
+const LIGHT_CACHE_MAX_BYTES = 96 * 1024 * 1024;
+
+/// Bump whenever a chunk's contents change, so region signatures go stale.
+function touchChunkLight(cx, cz) {
+  const chunk = world.chunks.get(chunkKey(cx, cz));
+  if (chunk) chunk.lightSig = (chunk.lightSig || 0) + 1;
+}
+
+function computeLightStore(entry) {
+  const bytes = entry.sky.length + entry.blk.length + entry.opq.length;
+  while (lightCacheBytes + bytes > LIGHT_CACHE_MAX_BYTES && lightCache.size) {
+    const oldest = lightCache.keys().next().value;
+    const old = lightCache.get(oldest);
+    lightCache.delete(oldest);
+    lightCacheBytes -= old.sky.length + old.blk.length + old.opq.length;
+  }
+  lightCache.set(entry.key, entry);
+  lightCacheBytes += bytes;
+}
 let lightQueue = new Int32Array(1 << 16);
 let lightQueueLen = 0;
 let lightEnabled = true;
@@ -721,6 +747,41 @@ function computeLight(cx, cz) {
   const y1 = Math.min(world.minY + world.height, (hi + 2) * 16);
   const h = y1 - y0;
   const volume = w * d * h;
+
+  // region signature over the 3x3 chunk neighbourhood — a cache hit
+  // (unchanged neighbourhood, same vertical span) restores the region
+  // with three memcpys instead of the full fill + BFS
+  const key = chunkKey(cx, cz);
+  let si = 0;
+  const sigs = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  for (let ox = -1; ox <= 1; ox++) {
+    for (let oz = -1; oz <= 1; oz++) {
+      const nb = world.chunks.get(chunkKey(cx + ox, cz + oz));
+      sigs[si++] = nb ? (nb.lightSig || 0) : -1;
+    }
+  }
+  const cached = lightCache.get(key);
+  if (cached && cached.h === h && cached.sigs.every((v, i) => v === sigs[i])) {
+    if (lightRegion.cap < volume) {
+      lightRegion.cap = volume;
+      lightRegion.sky = new Uint8Array(volume);
+      lightRegion.blk = new Uint8Array(volume);
+      lightRegion.opq = new Uint8Array(volume);
+      lightRegion.ext = new Uint8Array(volume);
+    }
+    lightRegion.x0 = (cx - 1) * 16;
+    lightRegion.z0 = (cz - 1) * 16;
+    lightRegion.y0 = y0;
+    lightRegion.w = w; lightRegion.d = d; lightRegion.h = h;
+    lightRegion.sky.set(cached.sky);
+    lightRegion.blk.set(cached.blk);
+    lightRegion.opq.set(cached.opq);
+    // move to the back so LRU eviction keeps recently used regions
+    lightCache.delete(key);
+    lightCache.set(key, cached);
+    return;
+  }
+
   if (lightRegion.cap < volume) {
     lightRegion.cap = volume;
     lightRegion.sky = new Uint8Array(volume);
@@ -858,6 +919,13 @@ function computeLight(cx, cz) {
       }
     }
   }
+
+  computeLightStore({
+    key, sigs, y0, h,
+    sky: lightRegion.sky.slice(0, volume),
+    blk: lightRegion.blk.slice(0, volume),
+    opq: lightRegion.opq.slice(0, volume),
+  });
 }
 
 /// Sky light of a cell (15 when the cell is outside the lit region — a good
@@ -948,10 +1016,12 @@ function decodeChunk(buffer) {
     secs.set(sy, { palette, bits, words, decoded: null });
   }
   world.chunks.set(chunkKey(cx, cz), { cx, cz, secs });
+  touchChunkLight(cx, cz);
   queueMesh(cx, cz);
-  // a fresh chunk changes what its neighbours should cull
-  queueMesh(cx - 1, cz); queueMesh(cx + 1, cz);
-  queueMesh(cx, cz - 1); queueMesh(cx, cz + 1);
+  // a fresh chunk changes what its neighbours should cull — deferred and
+  // coalesced so a chunk burst doesn't re-mesh everything five times
+  deferMesh(cx - 1, cz); deferMesh(cx + 1, cz);
+  deferMesh(cx, cz - 1); deferMesh(cx, cz + 1);
 }
 
 function sectionAt(cx, cz, si) {
@@ -986,6 +1056,7 @@ function setBlock(x, y, z, state) {
   const index = ((y & 15) * 16 + (z & 15)) * 16 + (x & 15);
   if (data[index] === state) return;
   data[index] = state;
+  touchChunkLight(cx, cz);
   queueMesh(cx, cz);
   if ((x & 15) === 0) queueMesh(cx - 1, cz);
   if ((x & 15) === 15) queueMesh(cx + 1, cz);
@@ -994,10 +1065,16 @@ function setBlock(x, y, z, state) {
 }
 
 function unloadChunk(cx, cz) {
-  world.chunks.delete(chunkKey(cx, cz));
-  const mesh = meshes.get(chunkKey(cx, cz));
+  const key = chunkKey(cx, cz);
+  const old = lightCache.get(key);
+  if (old) {
+    lightCacheBytes -= old.sky.length + old.blk.length + old.opq.length;
+    lightCache.delete(key);
+  }
+  world.chunks.delete(key);
+  const mesh = meshes.get(key);
   if (mesh) destroyMesh(mesh);
-  meshes.delete(chunkKey(cx, cz));
+  meshes.delete(key);
 }
 
 let lastSortChunk = null;
@@ -1063,6 +1140,25 @@ function queueMesh(cx, cz) {
   world.meshQueue.push(k);
 }
 
+// Neighbour re-meshes are deferred ~120 ms and coalesced: a bulk chunk
+// burst would otherwise re-mesh the same chunk once per arriving neighbour
+// (up to 5x the meshing work while loading or walking).
+const deferredMeshes = new Map();
+let deferredMeshTimer = null;
+function deferMesh(cx, cz) {
+  const k = chunkKey(cx, cz);
+  if (deferredMeshes.has(k)) return;
+  deferredMeshes.set(k, [cx, cz]);
+  if (deferredMeshTimer === null) {
+    deferredMeshTimer = setTimeout(() => {
+      deferredMeshTimer = null;
+      const batch = [...deferredMeshes.values()];
+      deferredMeshes.clear();
+      for (const [dcx, dcz] of batch) queueMesh(dcx, dcz);
+    }, 120);
+  }
+}
+
 // ------------------------------------------------------------------- geometry
 // Face shading is exactly vanilla's: the game multiplies each face by a fixed
 // factor — top 1.0, bottom 0.5, north/south 0.8, east/west 0.6 — and lets the
@@ -1080,18 +1176,55 @@ const QUAD_ORDER = [0, 1, 2, 0, 2, 3];
 const QUAD_ORDER_FLIP = [1, 2, 3, 1, 3, 0];
 
 class Geo {
-  constructor() { this.solid = []; this.trans = []; this.cutout = []; }
+  constructor() {
+    // Meshing is the hottest path in the client, so quads are written
+    // straight into three reused Float32Array scratch buffers (no plain
+    // array pushes, no per-chunk copies).  buildMesh uploads
+    // buf.a.subarray(0, buf.n) before the scratch is reused.
+    this.solid = { a: new Float32Array(1 << 16), n: 0 };
+    this.cutout = { a: new Float32Array(1 << 15), n: 0 };
+    this.trans = { a: new Float32Array(1 << 15), n: 0 };
+  }
 
-  /// Emit one quad from four corners given in the face's ring order.  Each
-  /// corner is [x, y, z, u, v, shade, sky, blk]; the vertex is 9 floats.
+  begin() {
+    this.solid.n = 0;
+    this.cutout.n = 0;
+    this.trans.n = 0;
+  }
+
+  /// Emit one quad from CORNER_SCRATCH (4 corners × 8 floats: x,y,z,u,v,
+  /// shade,sky,blk) in the face's ring order — or the flipped order when the
+  /// AO diagonal wants it.  Each vertex is 9 floats with `slot` at offset 5.
   quad(target, corners, slot, flip) {
     const order = flip ? QUAD_ORDER_FLIP : QUAD_ORDER;
-    for (let k = 0; k < 6; k++) {
-      const c = corners[order[k]];
-      target.push(c[0], c[1], c[2], c[3], c[4], slot, c[5], c[6], c[7]);
+    let n = target.n;
+    if (n + 54 > target.a.length) {
+      let cap = target.a.length;
+      while (cap < n + 54) cap *= 2;
+      const grown = new Float32Array(cap);
+      grown.set(target.a);
+      target.a = grown;
     }
+    const a = target.a;
+    for (let k = 0; k < 6; k++) {
+      const ci = order[k] * 8;
+      a[n] = corners[ci];
+      a[n + 1] = corners[ci + 1];
+      a[n + 2] = corners[ci + 2];
+      a[n + 3] = corners[ci + 3];
+      a[n + 4] = corners[ci + 4];
+      a[n + 5] = slot;
+      a[n + 6] = corners[ci + 5];
+      a[n + 7] = corners[ci + 6];
+      a[n + 8] = corners[ci + 7];
+      n += 9;
+    }
+    target.n = n;
   }
 }
+
+/// Shared corner output for faceCorners / the cross-shape emitter.
+const CORNER_SCRATCH = new Float32Array(4 * 8);
 
 /// Map a face-axis + local vertex corner to face UVs: top/bottom run across
 /// x and z, x-faces run across z and y, z-faces run across x and y.
@@ -1165,11 +1298,13 @@ const CROSS_B_BACK = [CROSS_B[1], CROSS_B[0], CROSS_B[3], CROSS_B[2]];
 /// style: each corner averages the light of the (up to) four cells that touch
 /// it on the face's outside, skipping solid ones, and dims by the AO table
 /// for the solid ones.  Returns 4 corners of [x,y,z,u,v,shade,sky,blk].
+/// Compute one face's four corners (position, uv, smooth light + AO) into
+/// CORNER_SCRATCH — allocates nothing.  Read via geo.quad() immediately.
 function faceCorners(f, x, y, z, box) {
   const x0 = box[0], y0 = box[1], z0 = box[2];
   const x1 = box[3], y1 = box[4], z1 = box[5];
   const nx = x + f.n[0], ny = y + f.n[1], nz = z + f.n[2];
-  const out = new Array(4);
+  const shade = f.shade;
   for (let k = 0; k < 4; k++) {
     const c = f.v[k];
     const cx = c[0] ? x1 : x0;
@@ -1179,8 +1314,16 @@ function faceCorners(f, x, y, z, box) {
     if (f.axis === 1) { u = cx; v = cz; }
     else if (f.axis === 0) { u = cz; v = cy; }
     else { u = cx; v = cy; }
+    const o = k * 8;
+    CORNER_SCRATCH[o] = x + cx;
+    CORNER_SCRATCH[o + 1] = y + cy;
+    CORNER_SCRATCH[o + 2] = z + cz;
+    CORNER_SCRATCH[o + 3] = u;
+    CORNER_SCRATCH[o + 4] = v;
     if (!lightEnabled) {
-      out[k] = [x + cx, y + cy, z + cz, u, v, f.shade, 1, 0];
+      CORNER_SCRATCH[o + 5] = shade;
+      CORNER_SCRATCH[o + 6] = 1;
+      CORNER_SCRATCH[o + 7] = 0;
       continue;
     }
     // the two in-plane directions this corner reaches across
@@ -1210,9 +1353,10 @@ function faceCorners(f, x, y, z, box) {
       blk += lightBlkAt(nx + dx + ex, ny + dy + ey, nz + dz + ez);
       n++;
     }
-    out[k] = [x + cx, y + cy, z + cz, u, v, f.shade * ao, sky / (n * 15), blk / (n * 15)];
+    CORNER_SCRATCH[o + 5] = shade * ao;
+    CORNER_SCRATCH[o + 6] = sky / (n * 15);
+    CORNER_SCRATCH[o + 7] = blk / (n * 15);
   }
-  return out;
 }
 
 /// Meshing is the hottest path in the client: it reads the precomputed state
@@ -1221,7 +1365,8 @@ function meshChunk(cx, cz) {
   const chunk = world.chunks.get(chunkKey(cx, cz));
   if (!chunk) return null;
   if (lightEnabled) computeLight(cx, cz);
-  const geo = new Geo();
+  const geo = meshChunk.geo || (meshChunk.geo = new Geo());
+  geo.begin();
   const bx = cx * CHUNK, bz = cz * CHUNK;
   const air = blocks.airState;
   const shapeOf = STATE.shape, opaqueOf = STATE.opaque;
@@ -1249,11 +1394,25 @@ function meshChunk(cx, cz) {
         const slot = sideTex[state];
         const sky = lightEnabled ? lightSkyAt(x, y, z) / 15 : 1;
         const blk = lightEnabled ? lightBlkAt(x, y, z) / 15 : 0;
-        const mk = (p) => [x + p[0], y + p[1], z + p[2], p[0], p[1], 1.0, sky, blk];
-        geo.quad(target, [mk(CROSS_A[0]), mk(CROSS_A[1]), mk(CROSS_A[2]), mk(CROSS_A[3])], slot, false);
-        geo.quad(target, [mk(CROSS_B[0]), mk(CROSS_B[1]), mk(CROSS_B[2]), mk(CROSS_B[3])], slot, false);
-        geo.quad(target, [mk(CROSS_A_BACK[0]), mk(CROSS_A_BACK[1]), mk(CROSS_A_BACK[2]), mk(CROSS_A_BACK[3])], slot, false);
-        geo.quad(target, [mk(CROSS_B_BACK[0]), mk(CROSS_B_BACK[1]), mk(CROSS_B_BACK[2]), mk(CROSS_B_BACK[3])], slot, false);
+        const emitCross = (shape) => {
+          for (let k = 0; k < 4; k++) {
+            const p = shape[k];
+            const o = k * 8;
+            CORNER_SCRATCH[o] = x + p[0];
+            CORNER_SCRATCH[o + 1] = y + p[1];
+            CORNER_SCRATCH[o + 2] = z + p[2];
+            CORNER_SCRATCH[o + 3] = p[0];
+            CORNER_SCRATCH[o + 4] = p[1];
+            CORNER_SCRATCH[o + 5] = 1.0;
+            CORNER_SCRATCH[o + 6] = sky;
+            CORNER_SCRATCH[o + 7] = blk;
+          }
+          geo.quad(target, CORNER_SCRATCH, slot, false);
+        };
+        emitCross(CROSS_A);
+        emitCross(CROSS_B);
+        emitCross(CROSS_A_BACK);
+        emitCross(CROSS_B_BACK);
         continue;
       }
 
@@ -1288,21 +1447,21 @@ function meshChunk(cx, cz) {
           else if (axis === 0 && face.axis === 0 && caps) slot = topTex[state];
           else if (axis === 2 && face.axis === 2 && caps) slot = topTex[state];
           else slot = sideTex[state];
-          const corners = faceCorners(face, x, y, z, box);
+          faceCorners(face, x, y, z, box);
           // vanilla's anisotropy fix: triangulate along the brighter diagonal
-          const b0 = corners[0][5] + corners[0][6] + corners[0][7];
-          const b1 = corners[1][5] + corners[1][6] + corners[1][7];
-          const b2 = corners[2][5] + corners[2][6] + corners[2][7];
-          const b3 = corners[3][5] + corners[3][6] + corners[3][7];
-          geo.quad(target, corners, slot, b0 + b2 > b1 + b3);
+          const b0 = CORNER_SCRATCH[5] + CORNER_SCRATCH[6] + CORNER_SCRATCH[7];
+          const b1 = CORNER_SCRATCH[13] + CORNER_SCRATCH[14] + CORNER_SCRATCH[15];
+          const b2 = CORNER_SCRATCH[21] + CORNER_SCRATCH[22] + CORNER_SCRATCH[23];
+          const b3 = CORNER_SCRATCH[29] + CORNER_SCRATCH[30] + CORNER_SCRATCH[31];
+          geo.quad(target, CORNER_SCRATCH, slot, b0 + b2 > b1 + b3);
         }
       }
     }
   }
   return {
-    solid: new Float32Array(geo.solid),
-    cutout: new Float32Array(geo.cutout),
-    trans: new Float32Array(geo.trans),
+    solid: geo.solid.a.subarray(0, geo.solid.n),
+    cutout: geo.cutout.a.subarray(0, geo.cutout.n),
+    trans: geo.trans.a.subarray(0, geo.trans.n),
   };
 }
 
@@ -1508,44 +1667,8 @@ uniform float uTanHalfFov;
 uniform float uAspect;
 uniform float uNight;
 uniform float uTime;
+uniform sampler2D uStars;
 out vec4 outColor;
-
-float hash2(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
-}
-
-float hash3(vec3 p) {
-  p = fract(p * vec3(0.1031, 0.1134, 0.0378));
-  p += dot(p, p.yzx + 33.33);
-  return fract((p.x + p.y) * p.z);
-}
-
-float valueNoise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
-  float a = hash2(i);
-  float b = hash2(i + vec2(1.0, 0.0));
-  float c = hash2(i + vec2(0.0, 1.0));
-  float d = hash2(i + vec2(1.0, 1.0));
-  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-}
-
-// Compute a square-projected coordinate for the vanilla blocky sun/moon.
-float squareDisc(vec3 dir, vec3 center, float halfSize) {
-  float d = dot(dir, center);
-  if (d <= 0.0) return 0.0;
-  vec3 upRef = abs(center.y) > 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
-  vec3 t = normalize(cross(upRef, center));
-  vec3 b = cross(center, t);
-  vec3 proj = dir / d - center;
-  float u = abs(dot(proj, t));
-  float v = abs(dot(proj, b));
-  float m = max(u, v);
-  return 1.0 - smoothstep(halfSize * 0.94, halfSize * 1.02, m);
-}
 
 void main() {
   vec3 dir = normalize(uForward + uRight * (vNdc.x * uAspect * uTanHalfFov) + uUp * (vNdc.y * uTanHalfFov));
@@ -1567,18 +1690,15 @@ void main() {
   float sunSide = max(dot(normalize(vec3(dir.x, 0.0, dir.z)), normalize(vec3(uSun.x, 0.0, uSun.z))), 0.0);
   base = mix(base, vec3(0.95, 0.45, 0.22), twilight * pow(sunSide, 2.0) * 0.65);
 
-  // Crisp pinpoint stars on a 3D spherical grid, only at night.
-  if (uNight > 0.55 && dir.y > 0.04) {
-    vec3 sd = normalize(dir);
-    vec3 cell = floor(sd * 90.0);
-    float h = hash3(cell);
-    if (h > 0.965) {
-      vec3 center = normalize(cell + vec3(0.5));
-      float d = length(sd - center);
-      float star = smoothstep(0.0045, 0.0012, d);
-      float twinkle = 0.78 + 0.22 * sin(uTime * (1.0 + h * 2.0) + h * 50.0);
+  // Stars come from a precomputed equirect texture (r = brightness,
+  // g = twinkle phase, a = mask) — far cheaper per pixel than hashing.
+  if (uNight > 0.55 && dir.y > 0.02) {
+    vec2 su = vec2(atan(dir.z, dir.x) * 0.15915494 + 0.5, acos(clamp(dir.y, -1.0, 1.0)) * 0.31830988);
+    vec4 s = texture(uStars, su);
+    if (s.a > 0.0) {
+      float twinkle = 0.78 + 0.22 * sin(uTime * (1.0 + s.g * 3.0) + s.g * 50.0);
       float fade = smoothstep(0.04, 0.22, dir.y) * smoothstep(0.55, 0.9, uNight);
-      base += vec3(0.95, 0.97, 1.0) * star * twinkle * fade;
+      base += vec3(0.95, 0.97, 1.0) * s.r * s.a * twinkle * fade;
     }
   }
 
@@ -1656,6 +1776,7 @@ try {
     uAspect: gl.getUniformLocation(program, 'uAspect'),
     uNight: gl.getUniformLocation(program, 'uNight'),
     uTime: gl.getUniformLocation(program, 'uTime'),
+    uStars: gl.getUniformLocation(program, 'uStars'),
   };
 
   lineProgram = (() => {
@@ -1747,9 +1868,51 @@ void main() {
   outColor = vec4(mix(col, uFog, fog * fog), tex.a * 0.8);
 }`;
 
-const skyTextures = { sun: null, moon: null, clouds: null };
+const skyTextures = { sun: null, moon: null, clouds: null, stars: null };
 let skySpriteProgram = null;
 let cloudProgram = null;
+
+/// The night sky's star field as a 1024x512 equirectangular texture built
+/// once on a canvas (r = brightness, g = twinkle phase, a = dot mask).
+/// Sampling this per pixel is far cheaper than hashing in the shader.
+function makeStarTexture() {
+  const w = 1024, h = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  const img = ctx.createImageData(w, h);
+  let seed = 0x5f3759df;
+  const rand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  for (let i = 0; i < 1700; i++) {
+    const x = Math.floor(rand() * w), y = Math.floor(rand() * h);
+    const r = rand();
+    const big = r > 0.97 ? 1 : r > 0.75 ? 2 : 1; // most stars are a single pixel
+    const bright = 0.5 + 0.5 * rand();
+    const phase = rand();
+    for (let dy = 0; dy < big; dy++) {
+      for (let dx = 0; dx < big; dx++) {
+        const o = (((y + dy) % h) * w + ((x + dx) % w)) * 4;
+        img.data[o] = Math.floor(bright * 255);
+        img.data[o + 1] = Math.floor(phase * 255);
+        img.data[o + 2] = 0;
+        img.data[o + 3] = 255;
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return tex;
+}
 let cloudVao = null;
 let cloudVbo = null;
 
@@ -1775,6 +1938,7 @@ function setupSkyExtras() {
   skyTextures.sun = loadSkyTexture('/assets/environment/sun.png', false);
   skyTextures.moon = loadSkyTexture('/assets/environment/moon_phases.png', false);
   skyTextures.clouds = loadSkyTexture('/assets/environment/clouds.png', true);
+  skyTextures.stars = makeStarTexture();
 
   skySpriteProgram = (() => {
     const program = gl.createProgram();
@@ -2842,6 +3006,11 @@ let lastFrame = performance.now();
 let walkPhase = 0;
 let bobAmt = 0;
 let lastBobPos = null;
+// dynamic resolution state (see draw())
+let frameAvgMs = 16;
+let frameAvgPrev = 0;
+let resAdjustAt = 0;
+let renderScalePinned = false;
 
 function frame(now) {
   const dt = Math.min(0.05, (now - lastFrame) / 1000);
@@ -2851,6 +3020,20 @@ function frame(now) {
     fps = Math.round((frames * 1000) / (now - lastFpsAt));
     frames = 0;
     lastFpsAt = now;
+  }
+
+  // --- dynamic resolution: drop the backing-store scale while frame times
+  // are long, recover carefully when there is headroom
+  frameAvgMs += ((now - (frameAvgPrev || now)) - frameAvgMs) * 0.1;
+  frameAvgPrev = now;
+  if (!renderScalePinned && now - resAdjustAt > 750) {
+    resAdjustAt = now;
+    const scale = view.renderScale || 1;
+    if (frameAvgMs > 24 && scale > 0.5) {
+      view.renderScale = Math.max(0.5, scale - 0.1);
+    } else if (frameAvgMs < 15 && scale < 1) {
+      view.renderScale = Math.min(1, scale + 0.05);
+    }
   }
 
   // --- keep the mesh window centred on the player, then drain the queue for a
@@ -3023,7 +3206,12 @@ function entityLightCached(entity, day) {
 
 
 function draw() {
-  const width = canvas.clientWidth, height = canvas.clientHeight;
+  // Backing store follows view.renderScale (dynamic resolution): when the
+  // GPU can't keep up, fewer pixels means the fragment cost scales down
+  // while the CSS-sized canvas keeps filling the window.
+  const scale = view.renderScale || 1;
+  const width = Math.max(1, Math.round(canvas.clientWidth * scale));
+  const height = Math.max(1, Math.round(canvas.clientHeight * scale));
   if (canvas.width !== width || canvas.height !== height) {
     canvas.width = width;
     canvas.height = height;
@@ -3088,6 +3276,11 @@ function draw() {
     gl.uniform1f(skyProgram.uAspect, width / height);
     gl.uniform1f(skyProgram.uNight, dn.night);
     gl.uniform1f(skyProgram.uTime, performance.now() / 1000);
+    if (skyTextures.stars) {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, skyTextures.stars);
+      gl.uniform1i(skyProgram.uStars, 0);
+    }
     gl.depthMask(false);
     gl.disable(gl.DEPTH_TEST);
     gl.bindVertexArray(skyProgram.vao);
@@ -3424,6 +3617,10 @@ let handVbo = null;
 let handSwingAt = -1e9;
 let bobX = 0, bobY = 0;
 
+/// Pseudo-entity for the camera's own light sample — goes through the same
+/// 300 ms cache as mobs so the hand never runs the glow scan per frame.
+const EYE_LIGHT = { id: '__eye__', pos: [0, 0, 0] };
+
 function ensureHandProgram() {
   const program = gl.createProgram();
   gl.attachShader(program, compile(gl.VERTEX_SHADER, HAND_VERTEX));
@@ -3475,10 +3672,10 @@ function drawHand(dn) {
   const ox = 0.54 * aspect - dip * 0.12 + bobX;
   const oy = -0.5 - dip * 0.42 + bobY;
 
-  const [sky, blk] = lightEnabled
-    ? entityLightAt(view.eye[0], view.eye[1], view.eye[2])
-    : [15, 0];
-  const lc = lightMix((sky / 15) * dn.day, blk / 15);
+  EYE_LIGHT.pos = [view.eye[0], view.eye[1], view.eye[2]];
+  const lc = lightEnabled
+    ? entityLightCached(EYE_LIGHT, dn.day)
+    : lightMix(1, 0);
   const bright = (lc[0] + lc[1] + lc[2]) / 3;
 
   const verts = [];
@@ -4008,6 +4205,11 @@ function ensureEntityTexMesh(floatsNeeded) {
   return entityTexMesh;
 }
 
+// Per-entity vertex cache for drawEntities: pose-keyed, pruned against the
+// live entity list every couple of seconds.
+const entityVertCache = new Map();
+let entityCachePruneAt = 0;
+
 function drawEntities(program, viewProj, eye, dn) {
   if (!player.entities.length) return;
   const now = performance.now();
@@ -4022,6 +4224,14 @@ function drawEntities(program, viewProj, eye, dn) {
   gl.activeTexture(gl.TEXTURE0);
   gl.uniform1i(tp.uTex, 0);
   gl.bindVertexArray(mesh.vao);
+
+  if (now - entityCachePruneAt > 2000) {
+    entityCachePruneAt = now;
+    const live = new Set(player.entities.map((e) => e.id));
+    for (const id of entityVertCache.keys()) {
+      if (!live.has(id)) entityVertCache.delete(id);
+    }
+  }
 
   for (const entity of player.entities) {
     if (player.entityId != null && entity.id === player.entityId && !view.topDown) continue;
@@ -4053,23 +4263,36 @@ function drawEntities(program, viewProj, eye, dn) {
     const sneakTilt = sneaking ? 0.38 : 0;
     const sneakY = sneaking ? -0.18 : 0;
 
-    let offset = 0;
-    const out = mesh.data;
-    for (const s of model.parts) {
-      let rx = 0, pyOff = 0;
-      if (s.part === 'head') { rx = headPitch; pyOff = sneakY * 0.9; }
-      else if (s.part === 'torso') { rx = sneakTilt; pyOff = sneakY * 0.5; }
-      else if (s.part === 'armL') { rx = (isZombie ? -1.4 : 0) - swingVal * (isZombie ? 0.2 : 1) + idleSway + sneakTilt * 0.5; pyOff = sneakY * 0.5; }
-      else if (s.part === 'armR') { rx = (isZombie ? -1.4 : 0) + swingVal * (isZombie ? 0.2 : 1) - idleSway + attackRx + sneakTilt * 0.5; pyOff = sneakY * 0.5; }
-      else if (s.part === 'legL') { rx = swingVal; }
-      else if (s.part === 'legR') { rx = -swingVal; }
-      offset = emitMcBox(out, offset, ex, ey, ez, s, tex.w, tex.h, sy, cy, rx, pyOff);
+    // Rebuild an entity's vertices only when its pose actually changed
+    // (position, rotation, animation quantised) — servers send entity state
+    // at 5-20 Hz, so rebuilding every rAF frame is pure waste.  The light
+    // uniform is applied per draw, not baked in.
+    const sig = entity.kind + '|' + ex.toFixed(2) + ',' + ey.toFixed(2) + ',' + ez.toFixed(2)
+      + '|' + yaw.toFixed(3) + '|' + headPitch.toFixed(3)
+      + '|' + swingVal.toFixed(2) + '|' + idleSway.toFixed(2) + '|' + attackRx.toFixed(2)
+      + '|' + (sneaking ? 1 : 0);
+    let cachedEnt = entityVertCache.get(entity.id);
+    if (!cachedEnt || cachedEnt.sig !== sig) {
+      let offset = 0;
+      const out = mesh.data;
+      for (const s of model.parts) {
+        let rx = 0, pyOff = 0;
+        if (s.part === 'head') { rx = headPitch; pyOff = sneakY * 0.9; }
+        else if (s.part === 'torso') { rx = sneakTilt; pyOff = sneakY * 0.5; }
+        else if (s.part === 'armL') { rx = (isZombie ? -1.4 : 0) - swingVal * (isZombie ? 0.2 : 1) + idleSway + sneakTilt * 0.5; pyOff = sneakY * 0.5; }
+        else if (s.part === 'armR') { rx = (isZombie ? -1.4 : 0) + swingVal * (isZombie ? 0.2 : 1) - idleSway + attackRx + sneakTilt * 0.5; pyOff = sneakY * 0.5; }
+        else if (s.part === 'legL') { rx = swingVal; }
+        else if (s.part === 'legR') { rx = -swingVal; }
+        offset = emitMcBox(out, offset, ex, ey, ez, s, tex.w, tex.h, sy, cy, rx, pyOff);
+      }
+      cachedEnt = { sig, verts: offset > 0 ? out.slice(0, offset) : null };
+      entityVertCache.set(entity.id, cachedEnt);
     }
-    if (offset > 0) {
+    if (cachedEnt.verts) {
       gl.bindTexture(gl.TEXTURE_2D, tex.tex);
       gl.bindBuffer(gl.ARRAY_BUFFER, mesh.vbo);
-      gl.bufferData(gl.ARRAY_BUFFER, out.subarray(0, offset), gl.DYNAMIC_DRAW);
-      gl.drawArrays(gl.TRIANGLES, 0, offset / 9);
+      gl.bufferData(gl.ARRAY_BUFFER, cachedEnt.verts, gl.DYNAMIC_DRAW);
+      gl.drawArrays(gl.TRIANGLES, 0, cachedEnt.verts.length / 9);
     }
   }
   gl.bindVertexArray(null);
@@ -4088,6 +4311,12 @@ function drawEntities(program, viewProj, eye, dn) {
   if (rd >= 2 && rd <= 32) view.renderDistance = rd;
   const fov = Number(params.get('fov'));
   if (fov >= 40 && fov <= 110) view.fov = fov;
+  // pin the backing-store scale (disables dynamic resolution)
+  const scale = Number(params.get('scale'));
+  if (scale >= 0.4 && scale <= 2) {
+    view.renderScale = scale;
+    renderScalePinned = true;
+  }
   if (params.get('auto') === '1') hideOverlay();
   // diagnostics: ?draw=0 / ?mesh=0 isolate the two halves of the frame
   if (params.get('draw') === '0') window.__noDraw = true;

@@ -5,6 +5,35 @@ All notable changes to Menace are documented here.  The project follows
 
 ## [Unreleased]
 
+### Performance
+
+- **Web viewer FPS (browser + software WebGL alike):**
+  - the night sky's stars are now sampled from a precomputed equirect
+    texture instead of a per-pixel hash — removes the dominant per-pixel
+    cost of the sky shader (measured 2.4x steady-state FPS headroom on
+    SwiftShader: 5.9 -> 14.3 fps at 960x540);
+  - dynamic resolution: while frame times are long the canvas backing store
+    scales down to 0.5x and recovers towards 1x when there is headroom
+    (`?scale=` pins it and disables the controller);
+  - meshing is allocation-free: quads go straight into three reused
+    Float32Array scratch buffers (no plain-array pushes, no per-chunk copy,
+    no ~100k corner arrays per chunk);
+  - computed light regions are cached per chunk (LRU, ~96 MB cap, keyed by
+    the 3x3 neighbourhood signatures) so re-meshes restore lighting with a
+    memcpy — warm light pass for 36 chunks dropped from 373 ms to 14 ms and
+    a full remesh from 1076 ms to ~260 ms;
+  - neighbour re-meshes after chunk loads are deferred ~120 ms and
+    coalesced, ending the up-to-5x redundant remeshing during bulk loads;
+  - entity vertices rebuild only when an entity's pose changes (servers
+    stream at 5-20 Hz, not per frame), and the held block's light sample
+    goes through the same 300 ms cache as mobs.
+- **Bot/gateway backend:**
+  - the gateway no longer encodes player/entity snapshots (12.5 Hz) while
+    no browser is connected — drains still run so queues stay bounded;
+  - `encode_chunk` re-uses each section's own palette packing
+    (`Section::pack_words_u32`) instead of decoding all 4096 cells and
+    re-packing them through a per-section HashMap.
+
 ### Added
 
 - **Vanilla-look web viewer (round 3).** The browser renderer now mimics the

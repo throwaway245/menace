@@ -81,36 +81,15 @@ pub fn encode_chunk(world: &World, x: i32, z: i32) -> Option<Vec<u8>> {
             out.extend_from_slice(&entry.to_le_bytes());
         }
 
-        let bits = if palette.len() <= 1 {
-            0
-        } else {
-            let mut b = 1u8;
-            while (1usize << b) < palette.len() {
-                b += 1;
-            }
-            b.max(1)
-        };
+        // The section already keeps its palette indices packed — re-pack them
+        // straight into u32 words instead of decoding every cell and looking
+        // it up in a state->index hash map.
+        let (bits, words_buf) = section.pack_words_u32();
         out.push(bits);
         if bits == 0 {
             continue;
         }
-        // pack 4096 indices into u32 words, entries never spanning a word.
-        // Palette lookups must be O(1) — the inner loop runs 4096 times.
-        let per_word = 32 / bits as usize;
-        let words = 4096usize.div_ceil(per_word);
-        out.extend_from_slice(&(words as u16).to_le_bytes());
-        let mut words_buf = vec![0u32; words];
-        let mut pos_of_state = std::collections::HashMap::new();
-        for (i, &s) in palette.iter().enumerate() {
-            pos_of_state.insert(s, i as u32);
-        }
-        for i in 0..4096usize {
-            let value = section.get_index(i) as u16;
-            let index = pos_of_state[&value];
-            let w = i / per_word;
-            let shift = (i % per_word) * bits as usize;
-            words_buf[w] |= index << shift;
-        }
+        out.extend_from_slice(&(words_buf.len() as u16).to_le_bytes());
         for word in words_buf {
             out.extend_from_slice(&word.to_le_bytes());
         }

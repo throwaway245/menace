@@ -709,9 +709,15 @@ fn pump_loop(bot: Arc<Bot>, clients: Arc<Mutex<Vec<Client>>>, shutdown: Arc<Atom
             }
         }
 
-        // --- player + entity snapshot
+        // --- player + entity snapshot (nothing to encode without clients,
+        // but the drains below still have to run so the queues stay bounded)
         if last_state.elapsed() >= STATE_INTERVAL {
             last_state = Instant::now();
+            if clients.lock().unwrap().is_empty() {
+                let _ = bot.shared().take_dirty_chunks();
+                let _ = bot.shared().take_block_changes();
+                ptrace(12);
+            } else {
             ptrace(12);
             let snapshot = bot.shared().snapshot();
             ptrace(13);
@@ -737,6 +743,7 @@ fn pump_loop(bot: Arc<Bot>, clients: Arc<Mutex<Vec<Client>>>, shutdown: Arc<Atom
             let list = clients.lock().unwrap();
             for client in list.iter() {
                 let _ = client.tx.send(Outgoing::Text(json.clone()));
+            }
             }
         }
 

@@ -61,19 +61,23 @@ def block_table() -> bytes:
 
 
 # ------------------------------------------------------------------ world gen
-SIZE = 48  # x,z in [0, SIZE)
+SIZE = 96  # x,z in [0, SIZE) — 6x6 chunks
 SEA = 62
 
 
 def height(x: int, z: int) -> int:
-    h = 64 + int(2.0 * math.sin(x / 9.0) + 1.5 * math.cos(z / 7.0))
-    if 18 <= x < 25 and 16 <= z < 23:  # pond basin
+    # periodic so any world size tiles seamlessly
+    px = x % 24
+    pz = z % 24
+    h = 64 + int(2.0 * math.sin(px / 9.0) + 1.5 * math.cos(pz / 7.0))
+    if 18 <= px < 25 and 16 <= pz < 23:  # pond basin
         return 61
     return max(52, min(76, h))
 
 
 def is_pool(x: int, z: int) -> bool:
-    return 19 <= x < 24 and 17 <= z < 22
+    px, pz = x % 24, z % 24
+    return 19 <= px < 24 and 17 <= pz < 22
 
 
 def section_sy_bounds():
@@ -84,6 +88,8 @@ def section_blocks(sy: int, cx: int, cz: int):
     """Blocks for one section as {index: state} with index ((y&15)*16+z)*16+x."""
     fills = {}
     y0 = sy * 16
+    # features (tree, torches, glass) only in the 0,0 tile of the pattern
+    tile_x, tile_z = cx % 4, cz % 4
     # only this chunk's 16x16 slice — the section index is chunk-local
     for z in range(cz * 16, cz * 16 + 16):
         for x in range(cx * 16, cx * 16 + 16):
@@ -108,7 +114,7 @@ def section_blocks(sy: int, cx: int, cz: int):
                         s = GRASS
                 if s:
                     fills[((y - y0) * 16 + (z & 15)) * 16 + (x & 15)] = s
-    if sy == 4:  # features live above the ground (y 64..79)
+    if sy == 4 and tile_x == 0 and tile_z == 0:  # features live above the ground (y 64..79)
         def put(x, y, z, s):
             if y0 <= y < y0 + 16 and x >> 4 == cx and z >> 4 == cz:
                 fills[((y - y0) * 16 + (z & 15)) * 16 + (x & 15)] = s
@@ -122,7 +128,7 @@ def section_blocks(sy: int, cx: int, cz: int):
                     if abs(dx) + abs(dz) + (dy - 4) <= 3 and not (dx == 0 and dz == 0 and dy < 4):
                         put(10 + dx, th + dy, 10 + dz, LEAVES)
         # torches scattered on the ground
-        for (tx, tz) in [(6, 5), (14, 20), (30, 30), (2, 40)]:
+        for (tx, tz) in [(6, 5), (14, 20), (30, 30), (2, 40), (36, 12), (50, 44)]:
             put(tx, height(tx, tz) + 1, tz, TORCH)
         # glowstone lamp — tests block light + warm tint
         put(16, height(16, 4) + 1, 4, GLOW)
@@ -307,8 +313,8 @@ class FakeGatewayHandler(BaseHTTPRequestHandler):
         try:
             self.ws_send(hello().encode())
             self.ws_send(block_table(), 0x2)
-            for cx in (-1, 0, 1):
-                for cz in (-1, 0, 1):
+            for cx in range(-3, 3):
+                for cz in range(-3, 3):
                     self.ws_send(chunk_message(cx, cz), 0x2)
             t0 = time.time()
             # stream state for a few seconds, then stop so browser tests can
