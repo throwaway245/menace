@@ -276,6 +276,22 @@ Captured through headless Chromium with SwiftShader WebGL2.*
 overlay names it (`looking at grass_block9 @ -4 69 3`), and the last line is the
 tab list — `online 1: Menace` — decoded from Player Info Update.*
 
+![Knight Network lobby: NPC plaza with skinned NPCs on rank pads](docs/screenshot-knight-npcs.png)
+
+*Live on a third-party network (Knight Network, backend 1.21.11 negotiated down
+to 1.20.1 via ViaVersion): the lobby's NPC plaza — skinned NPCs standing on
+their rank pads, stone-brick terrain, hedges, glowing lanterns, and the server
+chat decoded into the HUD.*
+
+![Knight Network lobby: spawn plaza from above the crowd](docs/screenshot-knight-plaza.png)
+
+*Same live session, wider view from spawn: the bot cluster on its podium,
+a decorated Christmas tree, medieval buildings, castle towers, a floating
+island and snow. Rendering this world at all took the Join Game dimension-bounds
+fix: a dimension type missing from the (translated) registry codec now falls
+back to vanilla-overworld −64..320 instead of 0..256, which had shifted every
+chunk lookup by 64 blocks and decoded the entire world as air.*
+
 ---
 
 ## How it works (short version)
