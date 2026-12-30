@@ -49,6 +49,15 @@ All notable changes to Menace are documented here.  The project follows
 
 ### Fixed
 
+- **Third-party servers rendered as an empty sky.** When the `Join Game`
+  registry codec did not contain the joined dimension's type (Knight's
+  ViaVersion translation renames it), the fallback guessed `min_y 0 /
+  height 256`. Every chunk section index was then shifted by 64 blocks and
+  `section_count` was 16 instead of 24, so the chunk decoder stopped at the
+  first all-empty section and *every* chunk decoded as air — the client saw
+  nothing but sky and entities. Unknown dimension types now fall back to the
+  vanilla-overworld bounds (−64..320), with a regression test and a
+  `[join]` log line showing the resolved bounds.
 - **The online-mode stream cipher was broken.** `Cfb8` cached a 16-byte
   keystream block and refilled it every 16 bytes, but standard CFB8 derives
   the keystream from `AES(register)` for *every single byte* — real servers
