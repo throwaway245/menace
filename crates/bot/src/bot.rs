@@ -28,8 +28,15 @@ use menace_protocol::packets::{play_packet, Packet, StatusResponse};
 use menace_protocol::serverbound as sb;
 use menace_protocol::ProtocolVersion;
 
-/// `Resource Pack` answer: the pack is not wanted.
-const RESOURCE_PACK_DECLINED: i32 = 1;
+/// `Resource Pack` answers.  `ACCEPTED` (2) goes out immediately, and
+/// `SUCCESSFULLY_LOADED` (3) follows a few seconds later — vanilla servers
+/// trust the response without checking the download.  An instant *decline*
+/// turned out to kick players from some custom cores (Knight's skyblock
+/// backend threw an internal error before its pack listener was ready), and
+/// declining real packs is useless to a bot anyway: menus render from
+/// in-world data, not from the pack.
+const RESOURCE_PACK_ACCEPTED: i32 = 2;
+const RESOURCE_PACK_LOADED: i32 = 3;
 use menace_world::{Registries, World};
 
 use crate::events::{BlockChange, ClickMode, Command, Event, Face, Hand, Task};
@@ -163,6 +170,15 @@ pub struct BotShared {
     pub protocol: ProtocolVersion,
     /// features the server advertised (bundle delimiter etc.)
     pub feature_flags: RwLock<Vec<String>>,
+    /// a resource pack we accepted; its `SUCCESSFULLY_LOADED` answer is sent
+    /// by the tick path a few seconds later (see the `ResourcePack` handler)
+    pub pack_pending: Mutex<Option<(u128, Instant)>>,
+    /// set on every `Join Game` (fresh join or proxy server switch); while it
+    /// stands the client holds back all position packets until the server has
+    /// told us where we are.  A vanilla client behaves exactly like this —
+    /// sending physics state from a *previous* server straight into a new
+    /// backend's join handler crashes several custom cores.
+    pub awaiting_sync: AtomicBool,
 }
 
 impl BotShared {
@@ -176,6 +192,8 @@ impl BotShared {
             dirty_chunks: Mutex::new(Vec::new()),
             block_changes: Mutex::new(Vec::new()),
             connected: AtomicBool::new(false),
+            pack_pending: Mutex::new(None),
+            awaiting_sync: AtomicBool::new(false),
             tick: AtomicU64::new(0),
             chat_seq: AtomicU64::new(0),
             latency: AtomicI32::new(0),
@@ -375,6 +393,12 @@ impl Bot {
         };
         let (info_id, info_payload) = sb::client_information(&info);
         conn.write_packet(info_id, &info_payload)?;
+        // vanilla announces its brand right after joining; some cores check it
+        let mut brand = Vec::with_capacity(16);
+        brand.push(7u8);
+        brand.extend_from_slice(b"vanilla");
+        let (bid, bp) = sb::plugin_message("minecraft:brand", &brand);
+        conn.write_packet(bid, &bp)?;
 
         let handle = std::thread::Builder::new()
             .name("menace-bot".into())
@@ -763,6 +787,14 @@ fn run_loop(
                                 }
                             }
                             Err(e) => {
+                                if let Ok(dir) = std::env::var("MENACE_DUMP_DIR") {
+                                    let path = format!("{dir}/bad-0x{packet_id:02X}.bin");
+                                    let _ = std::fs::write(&path, data);
+                                    let _ = ev_tx.send(Event::Error(format!(
+                                        "dumped 0x{packet_id:02X} ({} bytes) to {path}: {e}",
+                                        data.len()
+                                    )));
+                                }
                                 let _ = ev_tx.send(Event::Error(format!(
                                     "failed to parse packet 0x{packet_id:02X}: {e}"
                                 )));
@@ -848,6 +880,18 @@ fn tick_once(
 ) {
     poll_digging(shared, conn, st);
 
+    // resource pack: send the delayed "successfully loaded" answer
+    let due = shared
+        .pack_pending
+        .lock()
+        .unwrap()
+        .filter(|(_, at)| Instant::now() >= *at);
+    if let Some((uuid, _)) = due {
+        *shared.pack_pending.lock().unwrap() = None;
+        let (id, payload) = sb::resource_pack_response(uuid, RESOURCE_PACK_LOADED);
+        let _ = conn.write_packet(id, &payload);
+    }
+
     // Auto-respawn: wait a second after death, then ask the server.  The
     // request is sent once per death; a successful respawn flips `alive` back
     // and clears the timer.
@@ -898,6 +942,11 @@ fn tick_once(
     input.sprint = st.sprint;
     input.sneak = st.sneak;
 
+    // While waiting for the server's first position sync after a join, run
+    // physics but keep the send-baseline pinned to the current state and send
+    // nothing: we do not know where the server thinks we are yet.
+    let awaiting = shared.awaiting_sync.load(Ordering::SeqCst);
+
     let moved = {
         trace(14);
         let world = shared.world.read().unwrap();
@@ -916,6 +965,13 @@ fn tick_once(
     trace(18);
     st.ticks_since_send += 1;
 
+    if awaiting {
+        st.last_move_sent = Some((state.position, state.yaw, state.pitch, state.on_ground));
+        st.ticks_since_send = 0;
+        send_tick(shared, st, ev_tx);
+        return;
+    }
+
     let rotation_changed = match st.last_move_sent {
         Some((_, yaw, pitch, _)) => (yaw - state.yaw).abs() > 1e-3 || (pitch - state.pitch).abs() > 1e-3,
         None => true,
@@ -929,7 +985,11 @@ fn tick_once(
         None => true,
     };
 
-    if moved || rotation_changed || position_changed || ground_changed || st.ticks_since_send >= 20 {
+    // Vanilla clients send player-position packets only when something
+    // actually changed — an idle client stays silent.  Spamming unchanged
+    // position+rotation every second is a classic bot signature and some
+    // server cores kick for it.
+    if moved || rotation_changed || position_changed || ground_changed {
         let packet = if position_changed {
             sb::set_player_position_rotation(
                 state.position.x,
@@ -1171,17 +1231,37 @@ fn handle_command(
             button,
             mode,
         } => {
-            // the server reconciles clicks against the state id it last sent
-            let state_id = {
+            // The server reconciles clicks against the state id it last sent,
+            // and vanilla clients echo every slot the click may touch.  The
+            // empty prediction list used to be fine on vanilla servers, but
+            // ViaVersion (Knight's backends run 1.21.11 behind our 1.20.1)
+            // fails to translate a click without one and kicks the client with
+            // a DecoderException — so send our item view of the slot.
+            let (state_id, changed) = {
                 let state = shared.state.read().unwrap();
-                state
+                let c = state
                     .container
                     .as_ref()
-                    .filter(|c| c.window_id == window_id)
-                    .map(|c| c.state_id)
-                    .unwrap_or(0)
+                    .filter(|c| c.window_id == window_id);
+                let state_id = c.map(|c| c.state_id).unwrap_or(0);
+                let mut changed = Vec::new();
+                if let Some(c) = c {
+                    if slot >= 0 && (slot as usize) < c.slots.len() {
+                        let st = &c.slots[slot as usize];
+                        changed.push((slot, st.item_id, st.count));
+                    }
+                }
+                (state_id, changed)
             };
-            let (id, payload) = sb::click_container(state_id, slot, button, mode.id(), &[], None);
+            let (id, payload) = sb::click_container(
+                window_id as i32,
+                state_id,
+                slot,
+                button,
+                mode.id(),
+                &changed,
+                None,
+            );
             let _ = conn.write_packet(id, &payload);
         }
         Command::CloseContainer => {
@@ -1424,6 +1504,12 @@ fn handle_packet(
 ) -> Result<(), BotError> {
     match packet {
         Packet::JoinGame(game) => {
+            // was the client already playing?  then this JoinGame is a proxy
+            // server-switch, and a vanilla client re-announces itself: fresh
+            // client settings plus the brand plugin message.  Backends whose
+            // plugins wait for those kick silent clients.
+            let mid_play = shared.state.read().unwrap().has_position;
+            let view_distance = game.view_distance;
             let dimension = game.dimension();
             let mut world = shared.world.write().unwrap();
             world.min_y = dimension.min_y;
@@ -1441,6 +1527,22 @@ fn handle_packet(
             // fly at 4.4 m/s while the server still had us walking, so every
             // tick got corrected and the player could not move at all.
             state.flying = false;
+            drop(state);
+            shared.awaiting_sync.store(true, Ordering::SeqCst);
+            if mid_play {
+                let info = sb::ClientInformation {
+                    view_distance: view_distance.clamp(2, 32) as i8,
+                    ..Default::default()
+                };
+                let (sid, sp) = sb::client_information(&info);
+                let _ = conn.write_packet(sid, &sp);
+                let mut brand = Vec::with_capacity(16);
+                let tag = b"vanilla";
+                brand.push(tag.len() as u8);
+                brand.extend_from_slice(tag);
+                let (bid, bp) = sb::plugin_message("minecraft:brand", &brand);
+                let _ = conn.write_packet(bid, &bp);
+            }
         }
         Packet::ChunkData(chunk) => {
             let (cx, cz) = (chunk.x, chunk.z);
@@ -1516,9 +1618,16 @@ fn handle_packet(
                 } else {
                     pitch
                 };
-                state.on_ground = false;
+                // bit 0 of the flags byte is the server's on-ground verdict.
+                // Assuming "falling" here made physics re-announce the
+                // position after every server sync (ground flip -> extra
+                // position packet), and some cores keep re-syncing a client
+                // whose ground state disagrees — a correction storm that
+                // ended in "internal error" kicks on Knight's skyblock.
+                state.on_ground = flags & 0x01 != 0;
                 state.has_position = true;
             }
+            shared.awaiting_sync.store(false, Ordering::SeqCst);
             let (id, payload) = sb::confirm_teleportation(teleport_id);
             let _ = conn.write_packet(id, &payload);
         }
@@ -1897,11 +2006,15 @@ fn handle_packet(
             }
         }
         Packet::ResourcePack { uuid, .. } => {
-            // Answer immediately with "declined" so servers that wait for the
-            // response (vanilla keeps the pack pending otherwise) are not
-            // stalled.  Lobby servers work fine without their resource pack.
-            let (id, payload) = sb::resource_pack_response(uuid, RESOURCE_PACK_DECLINED);
+            // Answer "accepted" right away (vanilla keeps the pack pending
+            // otherwise) and follow with "successfully loaded" a few seconds
+            // later from the tick path.  An instant *decline* kicked players
+            // from some custom cores (Knight's skyblock backend threw an
+            // internal error on it), and the pack contents themselves are of
+            // no use to a headless bot.
+            let (id, payload) = sb::resource_pack_response(uuid, RESOURCE_PACK_ACCEPTED);
             let _ = conn.write_packet(id, &payload);
+            *shared.pack_pending.lock().unwrap() = Some((uuid, Instant::now() + Duration::from_secs(3)));
         }
         Packet::PluginMessage { .. }
         | Packet::BundleDelimiter
@@ -2211,11 +2324,14 @@ mod tests {
         }
         assert_eq!(id, menace_protocol::ids::serverbound::play::CLICK_CONTAINER);
         let mut r = menace_protocol::Reader::new(&payload);
+        assert_eq!(r.u8().unwrap(), 2); // container id comes FIRST (1.20.1 spec)
         assert_eq!(r.varint().unwrap(), 7); // tracked state id
         assert_eq!(r.i16().unwrap(), 10); // slot
         assert_eq!(r.i8().unwrap(), 1); // button
         assert_eq!(r.varint().unwrap(), 1); // QuickMove
-        assert_eq!(r.varint().unwrap(), 0); // no changed slots sent
+        assert_eq!(r.varint().unwrap(), 1); // one predicted changed slot ...
+        assert_eq!(r.i16().unwrap(), 10); // ... at the clicked position
+        assert!(!r.bool().unwrap()); // predicted item: empty slot
         assert!(!r.bool().unwrap()); // nothing on the cursor
         assert!(r.is_empty());
     }
