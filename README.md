@@ -237,7 +237,8 @@ crates/bot        login, packet loop, physics, events, the Bot API
 crates/gateway    HTTP server, WebSocket server, world streaming to browsers
 crates/menace     the CLI (browser UI or headless REPL)
 web/              the browser client: HTML, CSS, WebGL2 renderer + mesher
-tools/            data generators (block registry, packet ids) and their inputs
+tools/            data generators (block registry, packet ids) and their inputs,
+                  research probes (tools/research/) and the viewer capture script
 assets/           generated block/packet data that the crates embed
 docs/             protocol notes, architecture, library guide
 CHANGELOG.md      release notes
@@ -291,6 +292,11 @@ island and snow. Rendering this world at all took the Join Game dimension-bounds
 fix: a dimension type missing from the (translated) registry codec now falls
 back to vanilla-overworld −64..320 instead of 0..256, which had shifted every
 chunk lookup by 64 blocks and decoded the entire world as air.*
+
+Both third-party captures were taken with `tools/capture.py`, which drives the
+viewer through headless Chromium and documents the pose/lighting overrides that
+make foreign-server screenshots work (degrees-not-radians camera, held-item
+view model, entity light).
 
 ---
 
