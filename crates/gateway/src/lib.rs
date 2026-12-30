@@ -239,7 +239,9 @@ fn handle_http(
                     &mut stream,
                     &Response::ok(content_type, bytes.to_vec()),
                 );
-            } else if (name.starts_with("entity/") || name.starts_with("armor/"))
+            } else if (name.starts_with("entity/")
+                || name.starts_with("armor/")
+                || name.starts_with("environment/"))
                 && name.ends_with(".png")
                 && !name.contains("..")
                 && !name.contains('\\')
