@@ -2324,11 +2324,14 @@ mod tests {
         }
         assert_eq!(id, menace_protocol::ids::serverbound::play::CLICK_CONTAINER);
         let mut r = menace_protocol::Reader::new(&payload);
+        assert_eq!(r.u8().unwrap(), 2); // container id comes FIRST (1.20.1 spec)
         assert_eq!(r.varint().unwrap(), 7); // tracked state id
         assert_eq!(r.i16().unwrap(), 10); // slot
         assert_eq!(r.i8().unwrap(), 1); // button
         assert_eq!(r.varint().unwrap(), 1); // QuickMove
-        assert_eq!(r.varint().unwrap(), 0); // no changed slots sent
+        assert_eq!(r.varint().unwrap(), 1); // one predicted changed slot ...
+        assert_eq!(r.i16().unwrap(), 10); // ... at the clicked position
+        assert!(!r.bool().unwrap()); // predicted item: empty slot
         assert!(!r.bool().unwrap()); // nothing on the cursor
         assert!(r.is_empty());
     }
