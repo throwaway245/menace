@@ -161,6 +161,9 @@ impl Connection {
 
     /// Write a packet: `id` plus the already-encoded payload.
     pub fn write_packet(&mut self, id: i32, payload: &[u8]) -> Result<()> {
+        if std::env::var_os("MENACE_TRACE").is_some() {
+            eprintln!("[tx] -> 0x{id:02X} ({} bytes)", payload.len() + 1);
+        }
         let mut body = Writer::with_capacity(payload.len() + 8);
         body.varint(id);
         body.bytes(payload);

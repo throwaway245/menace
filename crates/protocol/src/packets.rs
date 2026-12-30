@@ -1038,6 +1038,11 @@ mod tests {
 /// One inventory `Slot` as sent on the wire: a present flag, then (when
 /// present) the item id, the count and an optional NBT tag.  Returns
 /// `(item id, count)`, and `(0, 0)` for an empty slot.
+///
+/// The NBT is *skipped*, not decoded: we only care about item id and count,
+/// and servers routinely ship item tags whose strings are not valid UTF-8
+/// (legacy encodings in custom-item lore).  Vanilla tolerates those bytes;
+/// a `String::from_utf8` on them would fail the whole packet.
 fn read_slot(r: &mut Reader<'_>) -> Result<(i32, i8)> {
     if !r.bool()? {
         return Ok((0, 0));
@@ -1048,8 +1053,98 @@ fn read_slot(r: &mut Reader<'_>) -> Result<(i32, i8)> {
     if r.peek().first() == Some(&0) {
         r.u8()?;
     } else {
-        let (_, used) = crate::chunk::decode_nbt_any(r)?;
-        r.take(used)?;
+        skip_nbt_root(r)?;
     }
     Ok((item_id, count))
+}
+
+/// Skip a full NBT root tag (tag byte, root name, payload) without decoding.
+fn skip_nbt_root(r: &mut Reader<'_>) -> Result<()> {
+    let tag = r.u8()?;
+    if tag == 0 {
+        return Ok(()); // bare TAG_End: no payload
+    }
+    let name_len = r.i16()?;
+    if name_len > 0 {
+        r.take(name_len as usize)?;
+    }
+    skip_nbt_payload(r, tag, 0)
+}
+
+/// Skip the payload of one NBT tag.  `tag` is the already-read type byte.
+fn skip_nbt_payload(r: &mut Reader<'_>, tag: u8, depth: u32) -> Result<()> {
+    if depth > 512 {
+        return err("nbt nested too deeply");
+    }
+    match tag {
+        1 => {
+            r.take(1)?;
+        }
+        2 => {
+            r.take(2)?;
+        }
+        3 | 5 => {
+            r.take(4)?;
+        }
+        4 | 6 => {
+            r.take(8)?;
+        }
+        7 => {
+            let n = r.i32()?;
+            if n < 0 {
+                return err("negative array length");
+            }
+            r.take(n as usize)?;
+        }
+        8 => {
+            // strings are opaque bytes here — no UTF-8 validation on purpose
+            let n = r.i16()?;
+            if n < 0 {
+                return err("negative string length");
+            }
+            r.take(n as usize)?;
+        }
+        9 => {
+            let inner = r.u8()?;
+            let n = r.i32()?;
+            if n < 0 {
+                return err("negative list length");
+            }
+            if inner == 0 {
+                return Ok(()); // "end" element type: nothing follows
+            }
+            for _ in 0..n {
+                skip_nbt_payload(r, inner, depth + 1)?;
+            }
+        }
+        10 => {
+            loop {
+                let t = r.u8()?;
+                if t == 0 {
+                    return Ok(());
+                }
+                let name_len = r.i16()?;
+                if name_len > 0 {
+                    r.take(name_len as usize)?;
+                }
+                skip_nbt_payload(r, t, depth + 1)?;
+            }
+        }
+        11 => {
+            let n = r.i32()?;
+            if n < 0 {
+                return err("negative array length");
+            }
+            r.take(n as usize * 4)?;
+        }
+        12 => {
+            let n = r.i32()?;
+            if n < 0 {
+                return err("negative array length");
+            }
+            r.take(n as usize * 8)?;
+        }
+        other => return err(format!("unknown nbt tag type {other}")),
+    }
+    Ok(())
 }

@@ -435,12 +435,18 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
         match command {
             "help" | "?" => {
                 println!("say <text>      send a chat message");
+                println!("cmd <command>   run a server command (no leading slash)");
                 println!("goto <x> <z>    walk to a position");
                 println!("dig <x> <y> <z> break a block");
                 println!("place <x> <y> <z> [top|bottom|north|south|west|east]");
                 println!("look <yaw> <pitch>");
                 println!("input <w|a|s|d> [stop]");
                 println!("jump | respawn | status | stop");
+                println!("slot <0-8>      select a hotbar slot");
+                println!("use             right-click with the held item (opens menus)");
+                println!("block <x> <y> <z>   which block is at a position");
+                println!("scan <name> [r]     nearest blocks by name, e.g. scan log");
+                println!("inv             list your inventory");
                 println!("container       show the open container / your inventory");
                 println!("click <slot> [left|right|shift|drop|dropall]");
                 println!("close           close the open container");
@@ -531,6 +537,80 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 bot.click_container(window_id, slot, button, mode);
             }
             "close" => bot.close_container(),
+            "cmd" => {
+                let command = args.join(" ");
+                if command.is_empty() {
+                    println!("usage: cmd <server-command> (no leading slash)");
+                } else {
+                    bot.perform(command);
+                }
+            }
+            "slot" => match number(0) {
+                Some(slot) => bot.set_held_slot(slot as i8),
+                None => println!("usage: slot <0-8>"),
+            },
+            "block" => match (number(0), number(1), number(2)) {
+                (Some(x), Some(y), Some(z)) => {
+                    let world = bot.world();
+                    let state_id = world.get_block(x as i32, y as i32, z as i32);
+                    let name = menace_world::BlockTable::get().name(state_id);
+                    println!("block ({x}, {y}, {z}) = {name} (state {state_id})");
+                }
+                _ => println!("usage: block <x> <y> <z>"),
+            },
+            "scan" => {
+                let pattern = args.first().copied().unwrap_or("");
+                let radius = number(1).unwrap_or(6.0) as i32;
+                if pattern.is_empty() {
+                    println!("usage: scan <name-substring> [radius]");
+                    continue;
+                }
+                let position = bot.state().position;
+                let (px, py, pz) = (position.x as i32, position.y as i32, position.z as i32);
+                let world = bot.world();
+                let mut hits: Vec<(f64, i32, i32, i32)> = Vec::new();
+                for dx in -radius..=radius {
+                    for dy in -radius..=radius {
+                        for dz in -radius..=radius {
+                            let (x, y, z) = (px + dx, py + dy, pz + dz);
+                            let state_id = world.get_block(x, y, z);
+                            if state_id == 0 {
+                                continue;
+                            }
+                            if menace_world::BlockTable::get()
+                                .name(state_id)
+                                .contains(pattern)
+                            {
+                                let dist = ((dx * dx + dz * dz) as f64).sqrt()
+                                    + dy.abs() as f64 * 1.5;
+                                hits.push((dist, x, y, z));
+                            }
+                        }
+                    }
+                }
+                hits.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                println!(
+                    "scan \"{pattern}\" r={radius}: {} hits (nearest first)",
+                    hits.len()
+                );
+                for (_, x, y, z) in hits.iter().take(12) {
+                    println!("  {x} {y} {z}");
+                }
+            }
+            "use" => {
+                bot.use_item(menace_bot::Hand::Main);
+            }
+            "attack" => match number(0) {
+                Some(id) => bot.attack(id as i32),
+                None => println!("usage: attack <entity-id>"),
+            },
+            "inv" => {
+                for (i, stack) in bot.inventory().iter().enumerate() {
+                    if !stack.is_empty() {
+                        println!("  {i:>2}: item {} x{}", stack.item_id, stack.count);
+                    }
+                }
+            }
             "status" => {
                 let state = bot.state();
                 println!(

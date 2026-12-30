@@ -320,11 +320,16 @@ pub fn slot_bytes(item_id: i32, count: i8) -> Vec<u8> {
     w.into_inner()
 }
 
-/// `Click Container` — press a slot in an open window.  `changed` is our view
-/// of the slots we think the click affects (an empty list is accepted; the
-/// server reconciles with `Set Container Slot`).  `carried` is the stack held
-/// on the cursor, if any.
+/// `Click Container` — press a slot in an open window.  Wire order: container
+/// id (Byte), state id (VarInt), slot (Short), button (Byte), mode (VarInt),
+/// changed slots, carried item.  The container id used to be missing here,
+/// which shifted every following field — vanilla servers sometimes reconciled
+/// anyway, but ViaVersion (1.20.1 → newer backends) read garbage and kicked
+/// the client with a DecoderException on the first click.
+/// `changed` is our view of the slots the click affects; `carried` is the
+/// stack held on the cursor, if any.
 pub fn click_container(
+    container_id: i32,
     state_id: i32,
     slot: i16,
     button: i8,
@@ -333,7 +338,8 @@ pub fn click_container(
     carried: Option<(i32, i8)>,
 ) -> Built {
     let mut w = Writer::new();
-    w.varint(state_id)
+    w.u8(container_id as u8)
+        .varint(state_id)
         .i16(slot)
         .i8(button)
         .varint(mode)
@@ -430,7 +436,8 @@ mod tests {
     #[test]
     fn click_container_layout() {
         let (id, payload) = click_container(
-            42,
+            9, // window id
+            42, // state id
             -999, // the cursor slot
             0,
             0, // Pickup
@@ -439,6 +446,7 @@ mod tests {
         );
         assert_eq!(id, serverbound::play::CLICK_CONTAINER);
         let mut r = Reader::new(&payload);
+        assert_eq!(r.u8().unwrap(), 9); // container id
         assert_eq!(r.varint().unwrap(), 42); // state id
         assert_eq!(r.i16().unwrap(), -999); // slot
         assert_eq!(r.i8().unwrap(), 0); // button
