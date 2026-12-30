@@ -112,11 +112,16 @@ impl JoinGame {
             }
         }
         // Fallback so we can still function if the codec is unexpected.
+        // Vanilla 1.20.1 worlds (overworld-style lobby/survival servers) are
+        // -64..320; the old 0..256 guess shifted every chunk lookup by 64
+        // blocks and blanked out the world for servers whose dimension type
+        // name does not appear in the translated registry codec (e.g. behind
+        // ViaVersion with custom dimensions).
         DimensionInfo {
             name: self.dimension_type.clone(),
-            min_y: 0,
-            height: 256,
-            logical_height: 256,
+            min_y: -64,
+            height: 384,
+            logical_height: 384,
             has_skylight: true,
             has_ceiling: false,
             ultrawarm: false,
@@ -952,6 +957,39 @@ pub fn parse_biome_registry(codec: &Tag) -> BTreeMap<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use menace_nbt::Tag;
+
+    /// A join whose dimension type is missing from the (translated) registry
+    /// codec must fall back to vanilla-overworld bounds —64..320.  The old
+    /// 0..256 guess shifted every block lookup by 64 and blanked out servers
+    /// behind ViaVersion (Knight lobi rendered as pure air).
+    #[test]
+    fn unknown_dimension_type_falls_back_to_overworld_bounds() {
+        let game = JoinGame {
+            entity_id: 1,
+            hardcore: false,
+            gamemode: 0,
+            previous_gamemode: -1,
+            dimension_names: vec!["overworld".into()],
+            registry_codec: Tag::Compound(Default::default()),
+            dimension_type: "minecraft:some_custom_dimension".into(),
+            dimension_name: "overworld".into(),
+            hashed_seed: 0,
+            max_players: 20,
+            view_distance: 8,
+            simulation_distance: 8,
+            reduced_debug: false,
+            enable_respawn_screen: true,
+            is_debug: false,
+            is_flat: false,
+            death_location: None,
+            portal_cooldown: 0,
+        };
+        let dim = game.dimension();
+        assert_eq!(dim.min_y, -64);
+        assert_eq!(dim.height, 384);
+        assert_eq!(dim.section_count(), 24);
+    }
 
     /// Bytes captured from a vanilla 1.20.1 server for our own join:
     /// actions 0x3f (add player, chat, game mode, listed, latency, display

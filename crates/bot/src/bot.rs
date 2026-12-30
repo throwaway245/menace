@@ -1511,6 +1511,14 @@ fn handle_packet(
             let mid_play = shared.state.read().unwrap().has_position;
             let view_distance = game.view_distance;
             let dimension = game.dimension();
+            println!(
+                "[join] dimension {:?}: min_y {} height {} (world {}..{})",
+                dimension.name,
+                dimension.min_y,
+                dimension.height,
+                dimension.min_y,
+                dimension.min_y + dimension.height
+            );
             let mut world = shared.world.write().unwrap();
             world.min_y = dimension.min_y;
             world.height = dimension.height;
