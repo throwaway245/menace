@@ -7,6 +7,19 @@ All notable changes to Menace are documented here.  The project follows
 
 ### Added
 
+- **Spec-correct Click Container packet (1.20.1/763).** The packet now starts with
+  the Container ID (`u8`) per the protocol spec — it was missing entirely, which
+  shifted every following field and made the packet undecodable by the server
+  (ViaVersion reported the garbled bytes). The bot also fills in the changed-slots
+  prediction from the live container view and sends the real window id; the
+  layout regression test was updated to match.
+- **`MENACE_TRACE=1` packet tracing.** Per-packet byte counts on the connection
+  log, used to compare raw frames against the server's ViaVersion error reports.
+- **`tools/research/` raw-protocol clients + notes.** Two dependency-free 1.20.1
+  probe clients used against a ViaVersion (763 → 1.21.11) network, plus a README
+  of verified wire-format findings (teleport-confirm shape, Client Information
+  field count, Chat Command vs Chat Message, Click Container layout, heightmap
+  packing, tab-complete discovery).
 - **Sign in once, stay signed in (Microsoft online mode).** `--online` now
   saves the account's refresh token to `~/.cache/menace/session.json`
   (mode 0600) and renews the session silently on later runs — the
