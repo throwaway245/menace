@@ -69,8 +69,10 @@ fn asset(name: &str, embedded: &'static str) -> String {
 
 /// How often the gateway pushes world deltas / state to browsers.
 const PUMP_INTERVAL: Duration = Duration::from_millis(20);
-/// How often the player/entity snapshot is sent.
-const STATE_INTERVAL: Duration = Duration::from_millis(80);
+/// How often the player/entity snapshot is sent.  40 ms keeps entity motion
+/// smooth (the client interpolates in-between frames) at trivial bandwidth;
+/// the old 80 ms made everything feel a notch laggy.
+const STATE_INTERVAL: Duration = Duration::from_millis(40);
 /// Upper bound on entities sent to a browser per snapshot.
 const ENTITY_LIMIT: usize = 64;
 

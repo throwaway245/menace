@@ -89,13 +89,27 @@ All notable changes to Menace are documented here.  The project follows
     coalesced, ending the up-to-5x redundant remeshing during bulk loads;
   - entity vertices rebuild only when an entity's pose changes (servers
     stream at 5-20 Hz, not per frame), and the held block's light sample
-    goes through the same 300 ms cache as mobs.
+    goes through the same 300 ms cache as mobs;
+  - entity vertices are also **batched into one `bufferData` per frame**
+    instead of one per entity (38–50 driver uploads/sec → 6–11 on the
+    Knight lobby), and entity positions interpolate between snapshots so
+    movement glides at any frame rate;
+  - the mesh budget scales with the real frame time while a backlog exists
+    (the fixed 8 ms slice assumed 60 fps, so on slow machines the world
+    took a minute to appear), and `computeLight` skips sections whose
+    palette has no light-relevant block — light rebuilds dropped from
+    19.6 ms to ~7 ms per chunk and the world loads ~2.6× faster;
+  - the debug overlay gained a perf line (fps / frame ms / mesh ms /
+    queue length / render scale).
 - **Bot/gateway backend:**
   - the gateway no longer encodes player/entity snapshots (12.5 Hz) while
     no browser is connected — drains still run so queues stay bounded;
   - `encode_chunk` re-uses each section's own palette packing
     (`Section::pack_words_u32`) instead of decoding all 4096 cells and
-    re-packing them through a per-section HashMap.
+    re-packing them through a per-section HashMap;
+  - the player/entity snapshot interval dropped from 80 ms to 40 ms —
+    entity state latency halves for negligible bandwidth; the client
+    interpolates the in-between frames.
 
 ### Added
 
