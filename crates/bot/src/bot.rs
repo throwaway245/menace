@@ -432,6 +432,10 @@ impl Bot {
         self.shared.state.read().unwrap().clone()
     }
 
+    pub fn players(&self) -> Vec<PlayerInfo> {
+        self.shared.players.read().unwrap().values().cloned().collect()
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         self.shared.snapshot()
     }

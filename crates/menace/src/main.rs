@@ -441,7 +441,7 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("place <x> <y> <z> [top|bottom|north|south|west|east]");
                 println!("look <yaw> <pitch>");
                 println!("input <w|a|s|d> [stop]");
-                println!("jump | respawn | status | stop");
+                println!("jump | respawn | status | players | stop");
                 println!("slot <0-8>      select a hotbar slot");
                 println!("use             right-click with the held item (opens menus)");
                 println!("block <x> <y> <z>   which block is at a position");
@@ -624,6 +624,24 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                     bot.world().chunk_count(),
                     bot.latency_ms()
                 );
+            }
+            "players" => {
+                let players = bot.players();
+                if players.is_empty() {
+                    println!("no other players online");
+                } else {
+                    println!("{} player(s) online:", players.len());
+                    for p in players {
+                        let gm = match p.gamemode {
+                            0 => "survival",
+                            1 => "creative",
+                            2 => "adventure",
+                            3 => "spectator",
+                            _ => "unknown",
+                        };
+                        println!("  {} - {} (ping: {}ms)", p.name, gm, p.latency);
+                    }
+                }
             }
             "stop" | "quit" | "exit" => {
                 bot.disconnect();
