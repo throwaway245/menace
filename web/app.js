@@ -3073,15 +3073,23 @@ function updateDebug() {
   const state = net.lastState;
   if (!state) return;
   const p = player.pos;
+  const gmNames = ['survival', 'creative', 'adventure', 'spectator'];
+  const gmName = gmNames[player.gamemode] || 'unknown';
+  const timeOfDay = state.time % 24000;
+  const hours = Math.floor((timeOfDay / 1000 + 6) % 24);
+  const minutes = Math.floor((timeOfDay % 1000) * 60 / 1000);
   debugEl.textContent =
     `${fps} fps\n` +
     `xyz ${p.x.toFixed(2)} ${p.y.toFixed(2)} ${p.z.toFixed(2)}\n` +
+    `block ${Math.floor(p.x)} ${Math.floor(p.y)} ${Math.floor(p.z)}\n` +
     `chunk ${Math.floor(p.x / 16)} ${Math.floor(p.z / 16)}  ` +
     `loaded ${world.chunks.size}\n` +
     `ping ${state.ping}ms  tick ${state.tick}\n` +
-    `hp ${player.health}  food ${player.food}  gm ${player.gamemode}\n` +
-    `mode ${player.flying ? 'flying' : player.onGround ? 'ground' : 'air'}  ` +
-    `entities ${player.entities.length}\n` +
+    `hp ${player.health.toFixed(1)}  food ${player.food}  xp ${player.xpLevel}\n` +
+    `mode ${gmName}${player.flying ? ' (flying)' : ''}  ` +
+    `${player.onGround ? 'ground' : 'air'}\n` +
+    `time day ${Math.floor(state.world_age / 24000)} ${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}\n` +
+    `entities ${player.entities.length}  ` +
     `online ${player.players.length}` +
     (player.players.length
       ? `: ${player.players
@@ -3096,6 +3104,7 @@ function updateDebug() {
         ` @ ${targetBlock.x} ${targetBlock.y} ${targetBlock.z}`
       : '\nlooking at —');
 }
+
 
 // ------------------------------------------------------------------ main loop
 let lastFrame = performance.now();
