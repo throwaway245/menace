@@ -811,6 +811,11 @@ function computeLight(cx, cz) {
       for (const [sy, sec] of chunk.secs) {
         const baseY = sy * 16;
         if (baseY + 16 <= y0 || baseY >= y1) continue;
+        // A section whose palette has no opaque / opacity / emitter states
+        // contributes nothing to light — skip it without even decoding.
+        // Most sections are pure air, so this cuts the dominant fill loop
+        // by half or more on ordinary terrain.
+        if (sectionLightInert(sec)) continue;
         const data = decodeSection(sec);
         for (let i = 0; i < SECTION_VOLUME; i++) {
           const state = data[i];
@@ -973,6 +978,21 @@ function lightMix(sky, blk) {
 }
 
 // ---------------------------------------------------------------- world access
+/// True when no state in the section's palette blocks light or emits it.
+/// Cached on the section; `setBlock` clears it because a placed block can
+/// introduce a state id that the (server-built) palette does not contain.
+function sectionLightInert(sec) {
+  if (sec.lightInert !== undefined) return sec.lightInert;
+  const pal = sec.palette;
+  let inert = true;
+  for (let i = 0; i < pal.length; i++) {
+    const s = pal[i];
+    if (STATE.opaque[s] || STATE.extra[s] || STATE.glow[s]) { inert = false; break; }
+  }
+  sec.lightInert = inert;
+  return inert;
+}
+
 function decodeSection(sec) {
   if (sec.decoded) return sec.decoded;
   const out = new Uint16Array(SECTION_VOLUME);
@@ -1056,6 +1076,7 @@ function setBlock(x, y, z, state) {
   const index = ((y & 15) * 16 + (z & 15)) * 16 + (x & 15);
   if (data[index] === state) return;
   data[index] = state;
+  sec.lightInert = undefined;
   touchChunkLight(cx, cz);
   queueMesh(cx, cz);
   if ((x & 15) === 0) queueMesh(cx - 1, cz);
@@ -3059,6 +3080,8 @@ function updateDebug() {
           .map((p) => p.display || p.name)
           .join(', ')}${player.players.length > 6 ? '…' : ''}`
       : '') +
+    `\n${fps} fps  ${frameAvgMs.toFixed(1)} ms  mesh ${meshMsWindow.toFixed(1)} ms  ` +
+    `queue ${world.meshQueue.length}  meshes ${meshes.size}  scale ${view.renderScale || 1}` +
     (targetBlock
       ? `\nlooking at ${stateName(targetBlock.state)}${targetBlock.state}` +
         ` @ ${targetBlock.x} ${targetBlock.y} ${targetBlock.z}`
@@ -3073,6 +3096,8 @@ let lastBobPos = null;
 // dynamic resolution state (see draw())
 let frameAvgMs = 16;
 let frameAvgPrev = 0;
+// rolling mesh cost per frame, for the stats overlay
+let meshMsWindow = 0;
 let resAdjustAt = 0;
 let renderScalePinned = false;
 
@@ -3103,7 +3128,15 @@ function frame(now) {
   // --- keep the mesh window centred on the player, then drain the queue for a
   // few milliseconds per frame
   sortMeshQueue();
-  const budgetEnd = performance.now() + 8;
+  // Mesh budget scales with the *actual* frame time: a fixed 8 ms slice
+  // assumes 60 fps, so on a slow machine (or software GL) the queue drained
+  // at one mesh per frame and the world took a minute to appear.  While a
+  // large backlog exists use a bigger slice — it is loading, not playing.
+  const meshBudget = world.meshQueue.length > 24
+    ? Math.min(50, Math.max(8, frameAvgMs * 0.6))
+    : Math.min(12, Math.max(3, frameAvgMs * 0.35));
+  const budgetEnd = performance.now() + meshBudget;
+  const meshT0 = performance.now();
   while (!window.__noMesh && world.meshQueue.length && performance.now() < budgetEnd) {
     const k = world.meshQueue.shift();
     world.queued.delete(k);
@@ -3111,6 +3144,7 @@ function frame(now) {
     const cz = k - cx * 33554432;
     buildMesh(cx, cz);
   }
+  meshMsWindow += (performance.now() - meshT0 - meshMsWindow) * 0.1;
 
   // --- smooth the camera towards the authoritative position
   const target = player.pos;
@@ -3937,10 +3971,10 @@ function armorTexSlot(mat) {
 
 const entityAnim = new Map();
 function updateEntityAnim(entity, now) {
-  const [x, , z] = entity.pos;
+  const [x, y, z] = entity.pos;
   let a = entityAnim.get(entity.id);
   if (!a) {
-    a = { x, z, t: now, phase: 0, speed: 0, swing: 0 };
+    a = { x, z, t: now, phase: 0, speed: 0, swing: 0, rx: x, ry: y, rz: z };
     entityAnim.set(entity.id, a);
     return a;
   }
@@ -3949,6 +3983,17 @@ function updateEntityAnim(entity, now) {
   const instSpeed = Math.min(dist / dt, 10);
   a.speed += (instSpeed - a.speed) * Math.min(1, dt * 10);
   a.phase += a.speed * dt * 2.2;
+  // Exponential position smoothing: state updates arrive at 12-25 Hz, so
+  // rendering the in-between frames makes entities glide instead of stepping.
+  // Teleports snap.
+  if (dist > 8 || Math.abs(y - a.ry) > 8) {
+    a.rx = x; a.ry = y; a.rz = z;
+  } else {
+    const k = 1 - Math.exp(-dt * 14);
+    a.rx += (x - a.rx) * k;
+    a.ry += (y - a.ry) * k;
+    a.rz += (z - a.rz) * k;
+  }
   a.x = x; a.z = z; a.t = now;
   if (entity.swing) a.swing = 1;
   else a.swing = Math.max(0, a.swing - dt * 4.5);
@@ -4278,7 +4323,15 @@ function drawEntities(program, viewProj, eye, dn) {
   if (!player.entities.length) return;
   const now = performance.now();
   const tp = ensureEntityTexProgram();
-  const mesh = ensureEntityTexMesh(16 * 324);
+  // Scratch for pass A's per-entity rebuilds (one entity always fits the
+  // initial capacity).  The real mesh (grown to the batch size) is fetched
+  // and bound in pass B — growth reallocates the mesh object, so the VAO
+  // must be bound only after that.
+  let mesh = ensureEntityTexMesh(16 * 324);
+  // two-pass batch: pass A (loop below) collects {tex, light, verts}, pass B
+  // uploads everything with a single bufferData and issues per-entity draws
+  const batch = [];
+  let batchFloats = 0;
   gl.useProgram(tp.program);
   gl.uniformMatrix4fv(tp.uViewProj, false, viewProj);
   gl.uniform3f(tp.uEye, eye[0], eye[1], eye[2]);
@@ -4287,7 +4340,6 @@ function drawEntities(program, viewProj, eye, dn) {
   gl.uniform1f(tp.uFogFar, 1e9 + 1);
   gl.activeTexture(gl.TEXTURE0);
   gl.uniform1i(tp.uTex, 0);
-  gl.bindVertexArray(mesh.vao);
 
   if (now - entityCachePruneAt > 2000) {
     entityCachePruneAt = now;
@@ -4299,25 +4351,23 @@ function drawEntities(program, viewProj, eye, dn) {
 
   for (const entity of player.entities) {
     if (player.entityId != null && entity.id === player.entityId && !view.topDown) continue;
-    const [ex, ey, ez] = entity.pos;
-    const dx = ex - eye[0], dz = ez - eye[2];
+    const dx = entity.pos[0] - eye[0], dz = entity.pos[2] - eye[2];
     if (dx * dx + dz * dz > 1600) continue;
 
-    // light each mob by its own cell, so cave mobs are dark and torch-lit
-    // ones glow warm (cached per entity for a few hundred ms)
-    const lc = entityLightCached(entity, dn ? dn.day : 1);
-    gl.uniform3f(tp.uLight, lc[0], lc[1], lc[2]);
-
+    const anim = updateEntityAnim(entity, now);
     const url = entityTexUrl(entity);
     if (!url) continue;
     const tex = getEntityTexture(url);
     if (!tex.ready) continue;
 
+    // light each mob by its own cell, so cave mobs are dark and torch-lit
+    // ones glow warm (cached per entity for a few hundred ms)
+    const lc = entityLightCached(entity, dn ? dn.day : 1);
+
     const model = mcModelFor(entity);
     const yaw = ((entity.yaw || 0) * Math.PI) / 180;
     const headPitch = ((entity.pitch || 0) * Math.PI) / 180;
     const sy = Math.sin(yaw), cy = Math.cos(yaw);
-    const anim = updateEntityAnim(entity, now);
     const moveAmp = Math.min(1, anim.speed / 4.2) * 0.78;
     const swingVal = Math.sin(anim.phase) * moveAmp;
     const idleSway = Math.sin(now * 0.002 + entity.id) * 0.04;
@@ -4326,6 +4376,9 @@ function drawEntities(program, viewProj, eye, dn) {
     const sneaking = Boolean(entity.sneaking);
     const sneakTilt = sneaking ? 0.38 : 0;
     const sneakY = sneaking ? -0.18 : 0;
+
+    // smoothed render position (see updateEntityAnim)
+    const ex = anim.rx, ey = anim.ry, ez = anim.rz;
 
     // Rebuild an entity's vertices only when its pose actually changed
     // (position, rotation, animation quantised) — servers send entity state
@@ -4353,11 +4406,32 @@ function drawEntities(program, viewProj, eye, dn) {
       entityVertCache.set(entity.id, cachedEnt);
     }
     if (cachedEnt.verts) {
-      gl.bindTexture(gl.TEXTURE_2D, tex.tex);
-      gl.bindBuffer(gl.ARRAY_BUFFER, mesh.vbo);
-      gl.bufferData(gl.ARRAY_BUFFER, cachedEnt.verts, gl.DYNAMIC_DRAW);
-      gl.drawArrays(gl.TRIANGLES, 0, cachedEnt.verts.length / 9);
+      batch.push({ tex, lc, verts: cachedEnt.verts });
+      batchFloats += cachedEnt.verts.length;
     }
+  }
+
+  // One upload for the whole batch: the old path did bufferData + draw per
+  // entity per frame — dozens of driver uploads every frame even when no
+  // vertex had changed.
+  mesh = ensureEntityTexMesh(Math.max(batchFloats, 16 * 324));
+  gl.bindVertexArray(mesh.vao);
+  let bo = 0;
+  for (const item of batch) {
+    mesh.data.set(item.verts, bo);
+    bo += item.verts.length;
+  }
+  if (bo > 0) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, mesh.vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, mesh.data.subarray(0, bo), gl.DYNAMIC_DRAW);
+  }
+  let first = 0;
+  for (const item of batch) {
+    const count = item.verts.length / 9;
+    gl.bindTexture(gl.TEXTURE_2D, item.tex.tex);
+    gl.uniform3f(tp.uLight, item.lc[0], item.lc[1], item.lc[2]);
+    gl.drawArrays(gl.TRIANGLES, first, count);
+    first += count;
   }
   gl.bindVertexArray(null);
 }
