@@ -2040,6 +2040,41 @@ fn handle_packet(
             let mut entities = shared.entities.write().unwrap();
             entities.remove(&collected_id);
         }
+        Packet::EntityAnimation { entity_id, animation } => {
+            // Animation IDs: 0=swing main hand, 1=take damage, 2=leave bed,
+            // 3=swing offhand, 4=critical hit, 5=magic critical hit
+            let mut entities = shared.entities.write().unwrap();
+            if let Some(entity) = entities.get_mut(&entity_id) {
+                // Store animation state for rendering (future enhancement)
+                let _ = (animation, entity);
+            }
+        }
+        Packet::SetBlockDestroyStage { entity_id, x, y, z, stage } => {
+            // Show crack overlay on blocks being broken by entities
+            // Stage 0-9 where 9 is about to break
+            let mut state = shared.state.write().unwrap();
+            if stage == 255 {
+                // Special value means "stop breaking"
+                state.breaking_block = None;
+            } else {
+                state.breaking_block = Some((x, y, z, stage));
+            }
+            let _ = entity_id;
+        }
+        Packet::WorldEvent { event_id, x, y, z, data, disable_relative_volume } => {
+            // Event IDs: 1000=dispenser dispenses, 1001=dispenser fail,
+            // 1015-1022=ghast sounds, 2000-2009=particle effects, etc.
+            // We don't render these yet but could track them for future use
+            let _ = (event_id, x, y, z, data, disable_relative_volume);
+        }
+        Packet::EntitySoundEffect { sound_id, sound_category, entity_id, volume, pitch } => {
+            // Sound plays at an entity's location
+            let _ = (sound_id, sound_category, entity_id, volume, pitch);
+        }
+        Packet::SoundEffect { sound_id, sound_category, x, y, z, volume, pitch } => {
+            // Sound plays at fixed coordinates (x,y,z are fixed-point i32)
+            let _ = (sound_id, sound_category, x, y, z, volume, pitch);
+        }
         Packet::Respawn {
             dimension_type,
             dimension_name,

@@ -395,6 +395,49 @@ pub enum Packet {
         collector_id: i32,
         amount: i32,
     },
+    /// `Entity Animation` (0x04): plays an animation on an entity, such as
+    /// arm swing (0) or critical hit (4). Used for visual feedback.
+    EntityAnimation {
+        entity_id: i32,
+        animation: u8,
+    },
+    /// `Set Block Destroy Stage` (0x07): shows cracking animation on a block
+    /// being broken. Stage 0-9 where 9 is about to break.
+    SetBlockDestroyStage {
+        entity_id: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        stage: u8,
+    },
+    /// `World Event` (0x25): plays a global event like block breaking sound,
+    /// particle effects, or ender dragon death.
+    WorldEvent {
+        event_id: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        data: i32,
+        disable_relative_volume: bool,
+    },
+    /// `Entity Sound Effect` (0x61): plays a sound at an entity's location.
+    EntitySoundEffect {
+        sound_id: i32,
+        sound_category: i32,
+        entity_id: i32,
+        volume: f32,
+        pitch: f32,
+    },
+    /// `Sound Effect` (0x62): plays a sound at a specific location.
+    SoundEffect {
+        sound_id: i32,
+        sound_category: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        volume: f32,
+        pitch: f32,
+    },
     SetHeldItem(i8),
     /// Entity equipment updates: `(slot_index, item_id, count)` where slot is
     /// 0=main hand, 1=off hand, 2=boots, 3=leggings, 4=chestplate, 5=helmet.
@@ -490,6 +533,11 @@ impl Packet {
             Packet::SetEntityMetadata { .. } => "SetEntityMetadata",
             Packet::ChunkBiomes { .. } => "ChunkBiomes",
             Packet::PickupItem { .. } => "PickupItem",
+            Packet::EntityAnimation { .. } => "EntityAnimation",
+            Packet::SetBlockDestroyStage { .. } => "SetBlockDestroyStage",
+            Packet::WorldEvent { .. } => "WorldEvent",
+            Packet::EntitySoundEffect { .. } => "EntitySoundEffect",
+            Packet::SoundEffect { .. } => "SoundEffect",
             Packet::SetHeldItem(_) => "SetHeldItem",
             Packet::SetEquipment { .. } => "SetEquipment",
             Packet::SetContainerSlot { .. } => "SetContainerSlot",
@@ -964,6 +1012,76 @@ pub fn play_packet(id: i32, data: &[u8], section_count: usize) -> Result<Packet>
                 collected_id,
                 collector_id,
                 amount,
+            }
+        }
+                clientbound::play::ENTITY_ANIMATION => {
+            let entity_id = r.varint()?;
+            let animation = r.u8()?;
+            Packet::EntityAnimation {
+                entity_id,
+                animation,
+            }
+        }
+        clientbound::play::SET_BLOCK_DESTROY_STAGE => {
+            let entity_id = r.varint()?;
+            let (x, y, z) = r.position()?;
+            let stage = r.u8()?;
+            Packet::SetBlockDestroyStage {
+                entity_id,
+                x,
+                y,
+                z,
+                stage,
+            }
+        }
+        clientbound::play::WORLD_EVENT => {
+            let event_id = r.i32()?;
+            let (x, y, z) = r.position()?;
+            let data = r.i32()?;
+            let disable_relative_volume = if r.remaining() > 0 {
+                r.bool()?
+            } else {
+                false
+            };
+            Packet::WorldEvent {
+                event_id,
+                x,
+                y,
+                z,
+                data,
+                disable_relative_volume,
+            }
+        }
+        clientbound::play::ENTITY_SOUND_EFFECT => {
+            let sound_id = r.varint()?;
+            let sound_category = r.varint()?;
+            let entity_id = r.varint()?;
+            let volume = r.f32()?;
+            let pitch = r.f32()?;
+            Packet::EntitySoundEffect {
+                sound_id,
+                sound_category,
+                entity_id,
+                volume,
+                pitch,
+            }
+        }
+        clientbound::play::SOUND_EFFECT => {
+            let sound_id = r.varint()?;
+            let sound_category = r.varint()?;
+            let x = r.i32()?;
+            let y = r.i32()?;
+            let z = r.i32()?;
+            let volume = r.f32()?;
+            let pitch = r.f32()?;
+            Packet::SoundEffect {
+                sound_id,
+                sound_category,
+                x,
+                y,
+                z,
+                volume,
+                pitch,
             }
         }
         other => Packet::Unknown {
