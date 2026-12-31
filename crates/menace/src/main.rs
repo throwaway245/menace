@@ -441,7 +441,7 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("place <x> <y> <z> [top|bottom|north|south|west|east]");
                 println!("look <yaw> <pitch>");
                 println!("input <w|a|s|d> [stop]");
-                println!("jump | respawn | status | players | stop");
+                println!("jump | respawn | status | players | time | pos | stop");
                 println!("slot <0-8>      select a hotbar slot");
                 println!("use             right-click with the held item (opens menus)");
                 println!("block <x> <y> <z>   which block is at a position");
@@ -642,6 +642,29 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                         println!("  {} - {} (ping: {}ms)", p.name, gm, p.latency);
                     }
                 }
+            }
+            "time" => {
+                let state = bot.state();
+                let time_of_day = state.world_time % 24000;
+                let hours = (time_of_day / 1000 + 6) % 24;
+                let minutes = ((time_of_day % 1000) * 60 / 1000);
+                println!("world time: day {}, {:02}:{:02} ({})", 
+                    state.world_age, hours, minutes, time_of_day);
+            }
+            "pos" => {
+                let state = bot.state();
+                let (bx, by, bz) = (
+                    state.position.x.floor() as i32,
+                    state.position.y.floor() as i32,
+                    state.position.z.floor() as i32
+                );
+                let (cx, cz) = (bx >> 4, bz >> 4);
+                println!("position: ({:.2}, {:.2}, {:.2})", 
+                    state.position.x, state.position.y, state.position.z);
+                println!("block: ({}, {}, {})", bx, by, bz);
+                println!("chunk: ({}, {})", cx, cz);
+                println!("yaw: {:.1}, pitch: {:.1}", state.yaw, state.pitch);
+                println!("on_ground: {}", state.on_ground);
             }
             "stop" | "quit" | "exit" => {
                 bot.disconnect();
