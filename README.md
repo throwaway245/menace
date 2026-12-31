@@ -371,13 +371,51 @@ Added 12 new packet handlers for better entity/world interaction:
 These handlers consume packet data correctly, preventing parser desync and ensuring the bot stays in sync with the server's world state.
 
 ### REPL Enhancements
-Added new commands for bot control and debugging:
-- **players** - List all online players with gamemode and latency
-- **time** - Show world time in human-readable format (day HH:MM)
-- **pos** - Detailed position info (coordinates, block, chunk, rotation)
-- **entities** - List nearby entities sorted by distance
-- **velocity** - Show current velocity and movement state
-- **inv** - Improved inventory display with named armor slots and hotbar
+Added comprehensive command suite for bot control and debugging:
+
+**Movement:**
+- `forward`, `back`, `left`, `right`, `jump`, `sprint`, `stop_sprint`
+- `look <yaw> <pitch>` - Set bot's look direction
+- `tp <x> <y> <z>` - Teleport to coordinates (requires creative/op)
+
+**Actions:**
+- `dig <x> <y> <z>` - Dig a block
+- `place <x> <y> <z> <face>` - Place a block
+- `attack <entity_id>` - Attack an entity
+- `use` - Use item in hand
+- `respawn` - Respawn after death
+- `slot <0-8>` - Select hotbar slot
+- `swap_hand` - Swap main/off hand items
+
+**Information:**
+- `status` - Show basic bot status
+- `pos` - Detailed position info (coordinates, block, chunk, rotation)
+- `players` - List all online players with gamemode and latency
+- `entities` - List nearby entities sorted by distance
+- `inv` - Inventory display with named armor slots and hotbar
+- `time` - Show world time in human-readable format (day HH:MM)
+- `weather` - Show current weather conditions
+- `health` - Show health, food, saturation, and XP level
+- `dimension` - Show dimension and spawn point
+- `biome` - Show current biome
+- `velocity` - Show velocity and movement state
+- `look` - Show what block the bot is looking at
+- `abilities` - Show gamemode abilities and permissions
+- `compass` - Show facing direction (N/S/E/W)
+- `block` - Show block information at feet/head level
+- `chunk` - Show current chunk information
+- `spawn` - Show spawn point location and distance
+- `stats` - Comprehensive bot and world statistics
+- `help` - Display all available commands
+
+**Communication:**
+- `say <message>` - Send chat message
+- `/<command>` - Run server command (e.g., /gamemode creative)
+
+**Utility:**
+- `clear` - Clear REPL screen
+- `version` - Show bot version
+- `stop` - Disconnect and exit
 
 ### Web Client Improvements
 - Enhanced debug overlay with more information (gamemode name, XP level, world time, block coordinates)
