@@ -1638,6 +1638,16 @@ fn handle_packet(
             shared.awaiting_sync.store(false, Ordering::SeqCst);
             let (id, payload) = sb::confirm_teleportation(teleport_id);
             let _ = conn.write_packet(id, &payload);
+            // Vanilla clients follow the teleport confirm with an immediate
+            // Set Player Position-Rotation at the new spot.  Without it the
+            // Knight backend (Velocity + ViaVersion) sat silent for ~24 s
+            // and then dropped us, so announce the position right away.
+            let (px, py, pz, yaw, pitch, on_ground) = {
+                let s = shared.state.read().unwrap();
+                (s.position.x, s.position.y, s.position.z, s.yaw, s.pitch, s.on_ground)
+            };
+            let (id, payload) = sb::set_player_position_rotation(px, py, pz, yaw, pitch, on_ground);
+            let _ = conn.write_packet(id, &payload);
         }
         Packet::SetHealth {
             health,
