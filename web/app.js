@@ -2293,7 +2293,8 @@ const player = {
   container: null,
   entities: [],
   players: [],      // tab list: name, gamemode, latency, display
-  received: false,
+    breaking_block: null,
+received: false,
 };
 
 function onState(message) {
@@ -2314,6 +2315,7 @@ function onState(message) {
   player.time = p.time ?? 0;
   player.worldAge = p.world_age ?? (player.worldAge || 0);
   player.digging = Array.isArray(p.digging) ? p.digging : null;
+  player.breaking_block = Array.isArray(p.breaking_block) ? p.breaking_block : null;
   player.xpLevel = p.xp_level ?? 0;
   player.entityId = p.entity_id ?? null;
   player.received = true;
@@ -3502,9 +3504,16 @@ function draw() {
     gl.disable(gl.BLEND);
   }
 
-  // --- block-break cracks on whatever the bot is digging
+    // --- block-break cracks on whatever the bot is digging
   if (alphaProgram && player.digging && !topDown.on) {
-    drawCracks(viewProj, dn, eye);
+    drawCracks(viewProj, dn, eye, player.digging);
+  }
+  // --- block-break cracks from other entities
+  if (alphaProgram && player.breaking_block && !topDown.on) {
+    const [bx, by, bz, bstage] = player.breaking_block;
+    // Convert stage (0-9) to progress (0.0-1.0)
+    const bprogress = bstage / 10.0;
+    drawCracks(viewProj, dn, eye, [bx, by, bz, bprogress]);
   }
 
   // --- entities: textured mobs and players, lit by their local light
@@ -3634,8 +3643,8 @@ void main() {
   };
 }
 
-function drawCracks(viewProj, dn, eye) {
-  const [dx, dy, dz, progress] = player.digging;
+function drawCracks(viewProj, dn, eye, diggingData) {
+  const [dx, dy, dz, progress] = diggingData;
   if (!(progress >= 0) || progress >= 1) return;
   const stage = Math.max(0, Math.min(9, Math.floor(progress * 10)));
   if (!crackTex) makeCrackTexture();
