@@ -441,7 +441,7 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("place <x> <y> <z> [top|bottom|north|south|west|east]");
                 println!("look <yaw> <pitch>");
                 println!("input <w|a|s|d> [stop]");
-                println!("jump | respawn | status | players | time | pos | entities | velocity | look | health | weather | abilities | stop");
+                println!("jump | respawn | status | players | time | pos | entities | velocity | look | health | weather | abilities | dimension | stop");
                 println!("slot <0-8>      select a hotbar slot");
                 println!("use             right-click with the held item (opens menus)");
                 println!("block <x> <y> <z>   which block is at a position");
@@ -547,6 +547,20 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("Invulnerable: {}", state.gamemode == 1 || state.gamemode == 3);
                 println!("Can break blocks: {}", state.gamemode != 2);
                 println!("Can place blocks: {}", state.gamemode != 2);
+            }
+            "dimension" => {
+                let state = bot.state();
+                println!("Dimension: {}", state.dimension);
+                println!("Dimension Type: {}", state.dimension_type);
+                
+                if let Some(spawn) = state.spawn {
+                    println!("Spawn Point: ({:.1}, {:.1}, {:.1})", spawn.x, spawn.y, spawn.z);
+                } else {
+                    println!("Spawn Point: Not set");
+                }
+                
+                // Show view distance
+                println!("View Distance: {} chunks", state.view_distance);
             }
             "input" => {
                 let input = match args.first().copied().unwrap_or("") {
@@ -904,6 +918,20 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("Invulnerable: {}", state.gamemode == 1 || state.gamemode == 3);
                 println!("Can break blocks: {}", state.gamemode != 2);
                 println!("Can place blocks: {}", state.gamemode != 2);
+            }
+            "dimension" => {
+                let state = bot.state();
+                println!("Dimension: {}", state.dimension);
+                println!("Dimension Type: {}", state.dimension_type);
+                
+                if let Some(spawn) = state.spawn {
+                    println!("Spawn Point: ({:.1}, {:.1}, {:.1})", spawn.x, spawn.y, spawn.z);
+                } else {
+                    println!("Spawn Point: Not set");
+                }
+                
+                // Show view distance
+                println!("View Distance: {} chunks", state.view_distance);
             }
             "stop" | "quit" | "exit" => {
                 bot.disconnect();
