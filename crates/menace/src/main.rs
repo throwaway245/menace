@@ -441,7 +441,7 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("place <x> <y> <z> [top|bottom|north|south|west|east]");
                 println!("look <yaw> <pitch>");
                 println!("input <w|a|s|d> [stop]");
-                println!("jump | respawn | status | players | time | pos | stop");
+                println!("jump | respawn | status | players | time | pos | entities | stop");
                 println!("slot <0-8>      select a hotbar slot");
                 println!("use             right-click with the held item (opens menus)");
                 println!("block <x> <y> <z>   which block is at a position");
@@ -665,6 +665,32 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("chunk: ({}, {})", cx, cz);
                 println!("yaw: {:.1}, pitch: {:.1}", state.yaw, state.pitch);
                 println!("on_ground: {}", state.on_ground);
+            }
+            "entities" => {
+                let snapshot = bot.snapshot();
+                let player_pos = snapshot.player.position;
+                let mut entities: Vec<_> = snapshot.entities.values()
+                    .filter(|e| e.position.distance_to(player_pos) < 64.0)
+                    .collect();
+                entities.sort_by(|a, b| {
+                    let da = a.position.distance_to(player_pos);
+                    let db = b.position.distance_to(player_pos);
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                if entities.is_empty() {
+                    println!("no entities nearby");
+                } else {
+                    println!("{} entit(y/ies) within 64 blocks:", entities.len());
+                    for e in entities.iter().take(20) {
+                        let dist = e.position.distance_to(player_pos);
+                        println!("  {} ({}) at ({:.1}, {:.1}, {:.1}) - {:.1}m", 
+                            e.id, e.kind_name, 
+                            e.position.x, e.position.y, e.position.z, dist);
+                    }
+                    if entities.len() > 20 {
+                        println!("  ... and {} more", entities.len() - 20);
+                    }
+                }
             }
             "stop" | "quit" | "exit" => {
                 bot.disconnect();
