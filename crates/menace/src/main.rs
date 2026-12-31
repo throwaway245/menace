@@ -69,7 +69,9 @@ OPTIONS:
                                remembered for later runs)
         --fresh-signin         ignore the saved session and sign in again
         --logout               forget the saved session and exit
-        --client-id <ID>       optional: use your own Azure AD app client ID\n                               instead of the built-in one (also: MENACE_CLIENT_ID\n                               env var, or config.json with {{\"client_id\": \"...\"}})\n
+        --client-id <ID>       Entra ID (Azure AD) app client ID for --online
+                               (or set MENACE_CLIENT_ID, or put {{\"client_id\":
+                               \"...\"}} in ~/.config/menace/config.json)
         --join <COMMAND>       run this server command after joining, e.g.
                                --join \"play arcade_dropper\" (no leading slash)
         --join-delay <SECS>    delay before --join is sent   [default: 5]
@@ -82,7 +84,7 @@ OPTIONS:
 EXAMPLES:
     menace --server play.example.net:25565 --username Steve
     menace --headless --server 127.0.0.1:25565
-    menace --online --server play.example.net:25565
+    menace --online --client-id 9ea3e... --server play.example.net:25565
     menace --online --server hypixel.net --join \"play arcade_dropper\"
 
 The browser UI is served on http://localhost:<PORT>/ — click to capture the
@@ -188,8 +190,7 @@ fn config_path() -> Option<std::path::PathBuf> {
 }
 
 /// Client id resolution order: `--client-id`, `MENACE_CLIENT_ID`, then the
-/// `client_id` field of the config file, then the built-in default (Prism
-/// Launcher's client ID).  Users don't need to register their own Azure app.
+/// `client_id` field of the config file.
 fn resolve_client_id(flag: &Option<String>) -> Result<String, String> {
     if let Some(id) = flag {
         return Ok(id.clone());
@@ -210,9 +211,7 @@ fn resolve_client_id(flag: &Option<String>) -> Result<String, String> {
             }
         }
     }
-    // Use the built-in default client ID (Prism Launcher's) so users don't need
-    // to register their own Azure app. They can still override it if they want.
-    Ok(menace_auth::DEFAULT_CLIENT_ID.to_string())
+    Err(client_id_help())
 }
 
 fn run(options: Options) -> Result<(), String> {
@@ -366,6 +365,29 @@ fn run(options: Options) -> Result<(), String> {
 
 /// The exact registration instructions shown when the user didn't pass any
 /// client ID. Menace never ships a default Entra ID app.
+fn client_id_help() -> String {
+    String::from(
+        "Microsoft online mode needs a client ID. Menace does not ship one — you must register\n\
+         your own Entra ID (Azure AD) app (about 5 minutes):\n\
+\n\
+         1. Open https://portal.azure.microsoft.com/ and create an app registration\n\
+            (App registrations > New registration).\n\
+         2. In \"Supported account types\" pick \"Personal Microsoft accounts only\".\n\
+            XboxLive.signin only works with consumer accounts; work/school\n\
+            accounts are rejected either way.\n\
+         3. In Authentication > Advanced settings, set \"Allow public client\n\
+            flows\" to \"Yes\" — without this, the device-code flow is refused.\n\
+         4. No redirect URI and no client secret are needed (public-client flow).\n\
+         5. Apps created after May 2023 must request Minecraft API approval via\n\
+            https://aka.ms/mce-reviewappid and wait for Mojang to approve the app\n\
+            before the Minecraft API will work.\n\
+         6. Copy the app's \"Application (client) ID\" and pass it with --client-id <ID>,\n\
+            or set MENACE_CLIENT_ID=<ID>.\n\
+\n\
+         See README.md > Microsoft online mode for the full walkthrough.",
+    )
+}
+
 /// A tiny REPL for headless use, mostly so the library is easy to poke at by
 /// hand.  Each line is a command:
 ///
