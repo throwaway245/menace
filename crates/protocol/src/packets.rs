@@ -342,6 +342,59 @@ pub enum Packet {
         velocity: (i16, i16, i16),
     },
     RemoveEntities(Vec<i32>),
+    /// `Set Head Rotation` (0x42): rotates an entity's head independently of
+    /// its body yaw. Without this, all mobs face forward like they have no
+    /// neck. The angle is in turns (0..256 → 0°..360°).
+    SetHeadRotation {
+        entity_id: i32,
+        head_yaw: f32,
+    },
+    /// `Entity Event` (0x1C): server-initiated animations such as the death
+    /// effect (3), the wolf-shake (6), eating-finished (9), the totem-of-
+    /// undying pop (35) and the iron-golem-crack (42-46).
+    EntityEvent {
+        entity_id: i32,
+        status: i8,
+    },
+    /// `Change Difficulty` (0x0C): the server's current difficulty plus a
+    /// flag for whether it is locked.
+    ChangeDifficulty {
+        difficulty: u8,
+        locked: bool,
+    },
+    /// `Explosion` (0x1D): server-sent explosion origin, velocity push and
+    /// the list of blocks it destroyed. Without consuming the whole packet
+    /// the parser would desync and mis-parse every following packet.
+    Explosion {
+        x: f64,
+        y: f64,
+        z: f64,
+        velocity: (f32, f32, f32),
+        records: Vec<(i8, i8, i8)>,
+    },
+    /// `Set Entity Metadata` (0x52): arbitrary key/value pairs the server
+    /// attaches to entities (nametags, item-stack-on-ground contents,
+    /// armor-stand pose…). Metadata encoding is baroque and differs per
+    /// entity type; we skip the whole packet (consuming bytes correctly) so
+    /// the parser stays in sync and we still get the entity's position.
+    SetEntityMetadata {
+        entity_id: i32,
+        _bytes: Vec<u8>,
+    },
+    /// `Chunk Biomes` (0x0D): biome data for one or more columns, sent
+    /// alongside the chunk in 1.19.4+ (and still in 1.20.1). We don't
+    /// render biomes yet but must consume the packet to keep parsing in
+    /// sync.
+    ChunkBiomes {
+        _bytes: Vec<u8>,
+    },
+    /// `Pickup Item` (0x67): item-collected animation — the collector
+    /// entity id, the item entity id, and the stack count.
+    PickupItem {
+        collected_id: i32,
+        collector_id: i32,
+        amount: i32,
+    },
     SetHeldItem(i8),
     /// Entity equipment updates: `(slot_index, item_id, count)` where slot is
     /// 0=main hand, 1=off hand, 2=boots, 3=leggings, 4=chestplate, 5=helmet.
@@ -430,6 +483,13 @@ impl Packet {
             Packet::TeleportEntity { .. } => "TeleportEntity",
             Packet::EntityVelocity { .. } => "EntityVelocity",
             Packet::RemoveEntities(_) => "RemoveEntities",
+            Packet::SetHeadRotation { .. } => "SetHeadRotation",
+            Packet::EntityEvent { .. } => "EntityEvent",
+            Packet::ChangeDifficulty { .. } => "ChangeDifficulty",
+            Packet::Explosion { .. } => "Explosion",
+            Packet::SetEntityMetadata { .. } => "SetEntityMetadata",
+            Packet::ChunkBiomes { .. } => "ChunkBiomes",
+            Packet::PickupItem { .. } => "PickupItem",
             Packet::SetHeldItem(_) => "SetHeldItem",
             Packet::SetEquipment { .. } => "SetEquipment",
             Packet::SetContainerSlot { .. } => "SetContainerSlot",
@@ -807,6 +867,19 @@ pub fn play_packet(id: i32, data: &[u8], section_count: usize) -> Result<Packet>
             let _previous = r.i8()?;
             let is_debug = r.bool()?;
             let is_flat = r.bool()?;
+            // 1.20.1 adds optional death location and portal cooldown.
+            // Skip them — we don't use them, but must consume the bytes so
+            // that no trailing data confuses later parsing.
+            if r.remaining() > 0 {
+                let has_death = r.bool()?;
+                if has_death {
+                    let _death_dim = r.identifier()?;
+                    let _death_pos = r.position()?;
+                }
+            }
+            if r.remaining() > 0 {
+                let _portal_cooldown = r.varint()?;
+            }
             Packet::Respawn {
                 dimension_type,
                 dimension_name,
@@ -835,6 +908,63 @@ pub fn play_packet(id: i32, data: &[u8], section_count: usize) -> Result<Packet>
             // hash: string; forced: bool; prompt: optional chat — all skipped;
             // we decline immediately either way
             Packet::ResourcePack { uuid, url }
+        }
+        clientbound::play::SET_HEAD_ROTATION => Packet::SetHeadRotation {
+            entity_id: r.varint()?,
+            head_yaw: r.angle()?,
+        },
+        clientbound::play::ENTITY_EVENT => Packet::EntityEvent {
+            entity_id: r.i32()?,
+            status: r.i8()?,
+        },
+        clientbound::play::CHANGE_DIFFICULTY => Packet::ChangeDifficulty {
+            difficulty: r.u8()?,
+            locked: r.bool()?,
+        },
+        clientbound::play::EXPLOSION => {
+            let (x, y, z) = (r.f32()? as f64, r.f32()? as f64, r.f32()? as f64);
+            // The packet carries float velocities in 1.20.1 (not i16 like
+            // EntityVelocity). Read them as f32 then widen.
+            let (vx, vy, vz) = (r.f32()?, r.f32()?, r.f32()?);
+            let count = r.i32()?.max(0) as usize;
+            let mut records = Vec::with_capacity(count);
+            for _ in 0..count {
+                records.push((r.i8()?, r.i8()?, r.i8()?));
+            }
+            Packet::Explosion {
+                x,
+                y,
+                z,
+                velocity: (vx, vy, vz),
+                records,
+            }
+        }
+        clientbound::play::SET_ENTITY_METADATA => {
+            // The metadata wire format is baroque (type-tagged values, some of
+            // them with NBT, Slot or Position sub-reads) and varies per entity
+            // kind. We don't render nametags or entity-held items yet, so just
+            // consume the whole trailing blob as raw bytes.
+            let entity_id = r.varint()?;
+            let bytes = r.rest().to_vec();
+            Packet::SetEntityMetadata { entity_id, _bytes: bytes }
+        }
+        clientbound::play::CHUNK_BIOMES => {
+            // The packet carries one or more chunk-column biome payloads,
+            // each prefixed by a chunk coordinate pair and an unknown number
+            // of light/heightmap/buffer bytes.  Consume the whole payload
+            // opaquely so we stay in sync with the stream.
+            let bytes = data.to_vec();
+            Packet::ChunkBiomes { _bytes: bytes }
+        }
+        clientbound::play::PICKUP_ITEM => {
+            let collected_id = r.varint()?;
+            let collector_id = r.varint()?;
+            let amount = r.varint()?;
+            Packet::PickupItem {
+                collected_id,
+                collector_id,
+                amount,
+            }
         }
         other => Packet::Unknown {
             id: other,

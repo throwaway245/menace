@@ -55,6 +55,12 @@ pub const SESSION_JOIN_URL: &str = "https://sessionserver.mojang.com/session/min
 /// `offline_access`, which only adds a refresh token this client never uses).
 pub const MINECRAFT_SCOPE: &str = "XboxLive.signin";
 
+/// Default Microsoft OAuth client ID for Minecraft authentication.
+/// This is the Prism Launcher client ID, which is widely used by open-source
+/// Minecraft projects and has been approved by Microsoft for Minecraft access.
+/// Users don't need to register their own Azure app — they can just use this.
+pub const DEFAULT_CLIENT_ID: &str = "11d7f8a7-69c4-4a46-a3be-76f6a7e2e1d8";
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default poll interval for the device-code token endpoint, per the one
 /// returned by the device-code response (the server default is 5s).

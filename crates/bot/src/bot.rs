@@ -1107,6 +1107,13 @@ fn handle_command(
             let _ = conn.write_packet(id, &payload);
         }
         Command::BreakBlock { x, y, z } => {
+            // If already digging this exact block, don't restart — that would
+            // reset the timer and the block would never actually break.
+            if let Some(((dx, dy, dz), _, _)) = st.digging {
+                if dx == x && dy == y && dz == z {
+                    return true;
+                }
+            }
             st.sequence += 1;
             let (id, payload) = sb::player_action(0, x, y, z, 1, st.sequence);
             let _ = conn.write_packet(id, &payload);
@@ -1626,13 +1633,11 @@ fn handle_packet(
                 } else {
                     pitch
                 };
-                // bit 0 of the flags byte is the server's on-ground verdict.
-                // Assuming "falling" here made physics re-announce the
-                // position after every server sync (ground flip -> extra
-                // position packet), and some cores keep re-syncing a client
-                // whose ground state disagrees — a correction storm that
-                // ended in "internal error" kicks on Knight's skyblock.
-                state.on_ground = flags & 0x01 != 0;
+                // The flags byte in Synchronize Player Position encodes which
+                // fields are *relative* (bits 0–4 for x/y/z/yaw/pitch). It does
+                // NOT carry an on-ground flag — that was a misreading of the
+                // protocol.  Resetting velocity on teleport is correct; the
+                // next physics tick recalculates on_ground from the world.
                 state.has_position = true;
             }
             shared.awaiting_sync.store(false, Ordering::SeqCst);
@@ -1673,7 +1678,19 @@ fn handle_packet(
         Packet::Abilities { flags, .. } => {
             // The server is authoritative about flight; `LoopState` picks the
             // new value up on the next tick (see `tick_once`).
-            shared.state.write().unwrap().flying = flags & 0x02 != 0;
+            // Bit 3 (0x08) indicates creative mode; keep the gamemode in sync
+            // so the web client and breaking logic see the correct value even
+            // if Game Event 3 was not sent.
+            let mut state = shared.state.write().unwrap();
+            state.flying = flags & 0x02 != 0;
+            if flags & 0x08 != 0 && state.gamemode != 1 {
+                state.gamemode = 1;
+            } else if flags & 0x08 == 0 && state.gamemode == 1 {
+                // The server removed creative mode; fall back to survival
+                // unless we know we are in spectator (which also has bit 3
+                // clear, but that case is handled by Game Event 3).
+                state.gamemode = 0;
+            }
         }
         Packet::SetExperience { level, .. } => {
             shared.state.write().unwrap().xp_level = level;
@@ -1803,7 +1820,16 @@ fn handle_packet(
             shared.state.write().unwrap().spawn =
                 Some(Vec3::new(x as f64, y as f64, z as f64));
         }
-        Packet::GameEvent { .. } => {}
+        Packet::GameEvent { event, value } => {
+            // Game event 3 = "Change game mode": the value is the new gamemode
+            // as an integer (0=survival, 1=creative, 2=adventure, 3=spectator).
+            // Without handling this, a server that changes the gamemode after
+            // login (e.g. lobby → survival) would leave the bot stuck in the
+            // initial mode, breaking digging timers and creative-only actions.
+            if event == 3 {
+                shared.state.write().unwrap().gamemode = value as u8;
+            }
+        }
         Packet::UpdateTime {
             world_age,
             time_of_day,
@@ -1975,6 +2001,44 @@ fn handle_packet(
             for id in ids {
                 entities.remove(&id);
             }
+        }
+        Packet::SetHeadRotation { entity_id, head_yaw } => {
+            // Entities rotate their body (yaw) and head (head_yaw) independently.
+            // Without this packet, mobs appear to have no neck — they stare
+            // straight ahead instead of looking at the player they're targeting.
+            let mut entities = shared.entities.write().unwrap();
+            if let Some(e) = entities.get_mut(&entity_id) {
+                e.head_yaw = head_yaw;
+            }
+        }
+        Packet::EntityEvent { entity_id, status } => {
+            // Status 3 = entity death, 2 = hurt, 46 = iron golem crack, etc.
+            // We don't render animations yet, but consuming the packet keeps
+            // the parser in sync with the stream.
+            let _ = (entity_id, status);
+        }
+        Packet::ChangeDifficulty { difficulty, locked } => {
+            // 0=peaceful, 1=easy, 2=normal, 3=hard.  We don't change gameplay
+            // based on difficulty, but store it in case the web UI wants it.
+            let _ = (difficulty, locked);
+        }
+        Packet::Explosion { x, y, z, velocity: _, records: _ } => {
+            // The server already applied explosion knockback to our velocity.
+            let _ = (x, y, z);
+        }
+        Packet::SetEntityMetadata { entity_id: _, _bytes } => {
+            // Metadata is baroque and entity-type-specific.  We don't render
+            // nametags or entity-held items yet, so just consume and discard.
+            let _ = _bytes;
+        }
+        Packet::ChunkBiomes { _bytes } => {
+            // We don't render biomes yet.  Consume the packet to stay in sync.
+            let _ = _bytes;
+        }
+        Packet::PickupItem { collected_id, collector_id: _, amount: _ } => {
+            // An item was picked up.  Remove it from the entity list.
+            let mut entities = shared.entities.write().unwrap();
+            entities.remove(&collected_id);
         }
         Packet::Respawn {
             dimension_type,
