@@ -441,7 +441,7 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("place <x> <y> <z> [top|bottom|north|south|west|east]");
                 println!("look <yaw> <pitch>");
                 println!("input <w|a|s|d> [stop]");
-                println!("jump | respawn | status | players | time | pos | entities | velocity | look | health | weather | abilities | dimension | biome | help | stats | compass | block | chunk | spawn | say <message> | /<command> | stop");
+                println!("jump | respawn | status | players | time | pos | entities | velocity | look | health | weather | abilities | dimension | biome | help | stats | compass | block | chunk | spawn | tp <x> <y> <z> | say <message> | /<command> | stop");
                 println!("slot <0-8>      select a hotbar slot");
                 println!("use             right-click with the held item (opens menus)");
                 println!("block <x> <y> <z>   which block is at a position");
@@ -725,6 +725,24 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                     println!("Direction: {}", direction);
                 } else {
                     println!("Spawn point not set");
+                }
+            }
+            cmd if cmd.starts_with("tp ") => {
+                let parts: Vec<&str> = cmd[3..].split_whitespace().collect();
+                if parts.len() == 3 {
+                    if let (Ok(x), Ok(y), Ok(z)) = (
+                        parts[0].parse::<f64>(),
+                        parts[1].parse::<f64>(),
+                        parts[2].parse::<f64>()
+                    ) {
+                        // Use server command for teleportation
+                        bot.perform(&format!("tp {} {} {}", x, y, z));
+                        println!("Sending teleport command to ({:.1}, {:.1}, {:.1})", x, y, z);
+                    } else {
+                        println!("usage: tp <x> <y> <z> (numbers only)");
+                    }
+                } else {
+                    println!("usage: tp <x> <y> <z>");
                 }
             }
             "input" => {
@@ -1261,6 +1279,24 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                     println!("Direction: {}", direction);
                 } else {
                     println!("Spawn point not set");
+                }
+            }
+            cmd if cmd.starts_with("tp ") => {
+                let parts: Vec<&str> = cmd[3..].split_whitespace().collect();
+                if parts.len() == 3 {
+                    if let (Ok(x), Ok(y), Ok(z)) = (
+                        parts[0].parse::<f64>(),
+                        parts[1].parse::<f64>(),
+                        parts[2].parse::<f64>()
+                    ) {
+                        // Use server command for teleportation
+                        bot.perform(&format!("tp {} {} {}", x, y, z));
+                        println!("Sending teleport command to ({:.1}, {:.1}, {:.1})", x, y, z);
+                    } else {
+                        println!("usage: tp <x> <y> <z> (numbers only)");
+                    }
+                } else {
+                    println!("usage: tp <x> <y> <z>");
                 }
             }
             "stop" | "quit" | "exit" => {
