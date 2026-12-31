@@ -441,7 +441,7 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("place <x> <y> <z> [top|bottom|north|south|west|east]");
                 println!("look <yaw> <pitch>");
                 println!("input <w|a|s|d> [stop]");
-                println!("jump | respawn | status | players | time | pos | entities | velocity | look | health | weather | stop");
+                println!("jump | respawn | status | players | time | pos | entities | velocity | look | health | weather | abilities | stop");
                 println!("slot <0-8>      select a hotbar slot");
                 println!("use             right-click with the held item (opens menus)");
                 println!("block <x> <y> <z>   which block is at a position");
@@ -530,6 +530,23 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 } else {
                     println!("Weather: Clear");
                 }
+            }
+            "abilities" => {
+                let state = bot.state();
+                let gm_name = match state.gamemode {
+                    0 => "Survival",
+                    1 => "Creative",
+                    2 => "Adventure",
+                    3 => "Spectator",
+                    _ => "Unknown"
+                };
+                
+                println!("Gamemode: {} ({})", state.gamemode, gm_name);
+                println!("Can fly: {}", state.gamemode == 1 || state.gamemode == 3);
+                println!("Flying: {}", state.flying);
+                println!("Invulnerable: {}", state.gamemode == 1 || state.gamemode == 3);
+                println!("Can break blocks: {}", state.gamemode != 2);
+                println!("Can place blocks: {}", state.gamemode != 2);
             }
             "input" => {
                 let input = match args.first().copied().unwrap_or("") {
@@ -870,6 +887,23 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 } else {
                     println!("Weather: Clear");
                 }
+            }
+            "abilities" => {
+                let state = bot.state();
+                let gm_name = match state.gamemode {
+                    0 => "Survival",
+                    1 => "Creative",
+                    2 => "Adventure",
+                    3 => "Spectator",
+                    _ => "Unknown"
+                };
+                
+                println!("Gamemode: {} ({})", state.gamemode, gm_name);
+                println!("Can fly: {}", state.gamemode == 1 || state.gamemode == 3);
+                println!("Flying: {}", state.flying);
+                println!("Invulnerable: {}", state.gamemode == 1 || state.gamemode == 3);
+                println!("Can break blocks: {}", state.gamemode != 2);
+                println!("Can place blocks: {}", state.gamemode != 2);
             }
             "stop" | "quit" | "exit" => {
                 bot.disconnect();
