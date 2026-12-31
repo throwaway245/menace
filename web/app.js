@@ -3096,6 +3096,7 @@ function updateDebug() {
     `mode ${gmName}${player.flying ? ' (flying)' : ''}  ` +
     `${player.onGround ? 'ground' : 'air'}\n` +
     `time day ${Math.floor(state.world_age / 24000)} ${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}\n` +
+    `${player.raining ? (player.thundering ? '⛈ Thunderstorm' : '🌧 Raining') : '☀ Clear'}\n` +
     `entities ${player.entities.length}  ` +
     `online ${player.players.length}` +
     (player.players.length
