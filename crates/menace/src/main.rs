@@ -441,7 +441,7 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("place <x> <y> <z> [top|bottom|north|south|west|east]");
                 println!("look <yaw> <pitch>");
                 println!("input <w|a|s|d> [stop]");
-                println!("jump | respawn | status | players | time | pos | entities | stop");
+                println!("jump | respawn | status | players | time | pos | entities | velocity | stop");
                 println!("slot <0-8>      select a hotbar slot");
                 println!("use             right-click with the held item (opens menus)");
                 println!("block <x> <y> <z>   which block is at a position");
@@ -718,6 +718,16 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                         println!("  ... and {} more", entities.len() - 20);
                     }
                 }
+            }
+            "velocity" => {
+                let state = bot.state();
+                let v = state.velocity;
+                let speed = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
+                println!("velocity: ({:.3}, {:.3}, {:.3})", v.x, v.y, v.z);
+                println!("speed: {:.3} m/tick ({:.3} m/s)", speed, speed * 20.0);
+                println!("sprinting: {}", state.sprinting);
+                println!("sneaking: {}", state.sneaking);
+                println!("flying: {}", state.flying);
             }
             "stop" | "quit" | "exit" => {
                 bot.disconnect();
