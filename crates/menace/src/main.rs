@@ -605,10 +605,37 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 None => println!("usage: attack <entity-id>"),
             },
             "inv" => {
-                for (i, stack) in bot.inventory().iter().enumerate() {
+                let state = bot.state();
+                println!("Inventory:");
+                println!("  Armor:");
+                for (i, slot_name) in ["Boots", "Leggings", "Chestplate", "Helmet"].iter().enumerate() {
+                    let stack = &state.inventory[5 + i];
                     if !stack.is_empty() {
-                        println!("  {i:>2}: item {} x{}", stack.item_id, stack.count);
+                        println!("    {}: item {} x{}", slot_name, stack.item_id, stack.count);
+                    } else {
+                        println!("    {}: empty", slot_name);
                     }
+                }
+                println!("  Hotbar:");
+                for i in 0..9 {
+                    let stack = &state.hotbar[i];
+                    let marker = if i == state.held_slot as usize { " *" } else { "" };
+                    if !stack.is_empty() {
+                        println!("    [{}]{}: item {} x{}", i, marker, stack.item_id, stack.count);
+                    } else {
+                        println!("    [{}]{}: empty", i, marker);
+                    }
+                }
+                println!("  Off-hand:");
+                let offhand = &state.inventory[45];
+                if !offhand.is_empty() {
+                    println!("    item {} x{}", offhand.item_id, offhand.count);
+                } else {
+                    println!("    empty");
+                }
+                let main_count = state.inventory[9..36].iter().filter(|s| !s.is_empty()).count();
+                if main_count > 0 {
+                    println!("  Main inventory: {} slots filled", main_count);
                 }
             }
             "status" => {
