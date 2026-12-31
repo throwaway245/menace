@@ -1833,6 +1833,17 @@ fn handle_packet(
             if event == 3 {
                 shared.state.write().unwrap().gamemode = value as u8;
             }
+            // Weather events
+            let mut state = shared.state.write().unwrap();
+            match event {
+                1 => state.raining = true,
+                2 => state.raining = false,
+                7 => state.rain_level = value,
+                8 => state.thunder_level = value,
+                _ => {}
+            }
+            // Thundering is when both rain and thunder level are high
+            state.thundering = state.raining && state.thunder_level > 0.0;
         }
         Packet::UpdateTime {
             world_age,

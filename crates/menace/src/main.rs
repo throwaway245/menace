@@ -441,7 +441,7 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("place <x> <y> <z> [top|bottom|north|south|west|east]");
                 println!("look <yaw> <pitch>");
                 println!("input <w|a|s|d> [stop]");
-                println!("jump | respawn | status | players | time | pos | entities | velocity | look | health | stop");
+                println!("jump | respawn | status | players | time | pos | entities | velocity | look | health | weather | stop");
                 println!("slot <0-8>      select a hotbar slot");
                 println!("use             right-click with the held item (opens menus)");
                 println!("block <x> <y> <z>   which block is at a position");
@@ -498,6 +498,37 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 }
                 if state.food <= 6 {
                     println!("⚠ Low food!");
+                }
+            }
+            "weather" => {
+                let state = bot.state();
+                let time_of_day = state.world_time % 24000;
+                let day = state.world_time / 24000;
+                
+                // Determine time period
+                let period = match time_of_day {
+                    0..=5999 => "Morning/Sunrise",
+                    6000..=11999 => "Day",
+                    12000..=13799 => "Evening/Sunset",
+                    13800..=23999 => "Night",
+                    _ => "Unknown"
+                };
+                
+                // Calculate hours and minutes
+                let hours = (time_of_day / 1000 + 6) % 24;
+                let minutes = ((time_of_day % 1000) * 60 / 1000) as i32;
+                
+                println!("Time: Day {}, {:02}:{:02} ({})", day, hours, minutes, period);
+                println!("World Age: {} ticks ({:.1} days)", state.world_time, state.world_time as f64 / 24000.0);
+                
+                // Weather information
+                if state.raining {
+                    println!("Weather: Raining (level: {:.0}%)", state.rain_level * 100.0);
+                    if state.thundering {
+                        println!("  Thunderstorm! (level: {:.0}%)", state.thunder_level * 100.0);
+                    }
+                } else {
+                    println!("Weather: Clear");
                 }
             }
             "input" => {
@@ -807,6 +838,37 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 }
                 if state.food <= 6 {
                     println!("⚠ Low food!");
+                }
+            }
+            "weather" => {
+                let state = bot.state();
+                let time_of_day = state.world_time % 24000;
+                let day = state.world_time / 24000;
+                
+                // Determine time period
+                let period = match time_of_day {
+                    0..=5999 => "Morning/Sunrise",
+                    6000..=11999 => "Day",
+                    12000..=13799 => "Evening/Sunset",
+                    13800..=23999 => "Night",
+                    _ => "Unknown"
+                };
+                
+                // Calculate hours and minutes
+                let hours = (time_of_day / 1000 + 6) % 24;
+                let minutes = ((time_of_day % 1000) * 60 / 1000) as i32;
+                
+                println!("Time: Day {}, {:02}:{:02} ({})", day, hours, minutes, period);
+                println!("World Age: {} ticks ({:.1} days)", state.world_time, state.world_time as f64 / 24000.0);
+                
+                // Weather information
+                if state.raining {
+                    println!("Weather: Raining (level: {:.0}%)", state.rain_level * 100.0);
+                    if state.thundering {
+                        println!("  Thunderstorm! (level: {:.0}%)", state.thunder_level * 100.0);
+                    }
+                } else {
+                    println!("Weather: Clear");
                 }
             }
             "stop" | "quit" | "exit" => {
