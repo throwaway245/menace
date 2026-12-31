@@ -441,7 +441,7 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("place <x> <y> <z> [top|bottom|north|south|west|east]");
                 println!("look <yaw> <pitch>");
                 println!("input <w|a|s|d> [stop]");
-                println!("jump | respawn | status | players | time | pos | entities | velocity | stop");
+                println!("jump | respawn | status | players | time | pos | entities | velocity | look | stop");
                 println!("slot <0-8>      select a hotbar slot");
                 println!("use             right-click with the held item (opens menus)");
                 println!("block <x> <y> <z>   which block is at a position");
@@ -728,6 +728,48 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("sprinting: {}", state.sprinting);
                 println!("sneaking: {}", state.sneaking);
                 println!("flying: {}", state.flying);
+            }
+            "look" => {
+                let state = bot.state();
+                let eye = state.eye();
+                let yaw_rad = (state.yaw as f64).to_radians();
+                let pitch_rad = (state.pitch as f64).to_radians();
+                
+                // Calculate look direction
+                let dx = -yaw_rad.sin() * pitch_rad.cos();
+                let dy = -pitch_rad.sin();
+                let dz = yaw_rad.cos() * pitch_rad.cos();
+                
+                // Raycast up to 6 blocks
+                let world = bot.world();
+                let mut x = eye.x;
+                let mut y = eye.y;
+                let mut z = eye.z;
+                let step = 0.1;
+                let max_dist = 6.0;
+                let mut dist = 0.0;
+                
+                while dist < max_dist {
+                    x += dx * step;
+                    y += dy * step;
+                    z += dz * step;
+                    dist += step;
+                    
+                    let bx = x.floor() as i32;
+                    let by = y.floor() as i32;
+                    let bz = z.floor() as i32;
+                    
+                    if let Some(state) = world.get_block(bx, by, bz) {
+                        if state != 0 {
+                            println!("Looking at block:");
+                            println!("  position: ({}, {}, {})", bx, by, bz);
+                            println!("  distance: {:.2} blocks", dist);
+                            println!("  state: {}", state);
+                            return;
+                        }
+                    }
+                }
+                println!("Not looking at any block (air for 6+ blocks)");
             }
             "stop" | "quit" | "exit" => {
                 bot.disconnect();
