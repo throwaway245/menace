@@ -441,7 +441,7 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("place <x> <y> <z> [top|bottom|north|south|west|east]");
                 println!("look <yaw> <pitch>");
                 println!("input <w|a|s|d> [stop]");
-                println!("jump | respawn | status | players | time | pos | entities | velocity | look | health | weather | abilities | dimension | biome | help | stats | compass | block | chunk | say <message> | /<command> | stop");
+                println!("jump | respawn | status | players | time | pos | entities | velocity | look | health | weather | abilities | dimension | biome | help | stats | compass | block | chunk | spawn | say <message> | /<command> | stop");
                 println!("slot <0-8>      select a hotbar slot");
                 println!("use             right-click with the held item (opens menus)");
                 println!("block <x> <y> <z>   which block is at a position");
@@ -710,6 +710,22 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 let command = &cmd[1..];
                 bot.perform(command);
                 println!("Sent command: /{}", command);
+            }
+            "spawn" => {
+                let state = bot.state();
+                if let Some(spawn) = state.spawn {
+                    let dist = state.position.distance_to(&spawn);
+                    println!("Spawn Point: ({:.1}, {:.1}, {:.1})", spawn.x, spawn.y, spawn.z);
+                    println!("Distance: {:.1} blocks", dist);
+                    let direction = match (spawn.x - state.position.x, spawn.z - state.position.z) {
+                        (dx, dz) if dx.abs() > dz.abs() => if dx > 0.0 { "East" } else { "West" },
+                        (dx, dz) if dz.abs() > dx.abs() => if dz > 0.0 { "South" } else { "North" },
+                        _ => "Here"
+                    };
+                    println!("Direction: {}", direction);
+                } else {
+                    println!("Spawn point not set");
+                }
             }
             "input" => {
                 let input = match args.first().copied().unwrap_or("") {
@@ -1230,6 +1246,22 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 let command = &cmd[1..];
                 bot.perform(command);
                 println!("Sent command: /{}", command);
+            }
+            "spawn" => {
+                let state = bot.state();
+                if let Some(spawn) = state.spawn {
+                    let dist = state.position.distance_to(&spawn);
+                    println!("Spawn Point: ({:.1}, {:.1}, {:.1})", spawn.x, spawn.y, spawn.z);
+                    println!("Distance: {:.1} blocks", dist);
+                    let direction = match (spawn.x - state.position.x, spawn.z - state.position.z) {
+                        (dx, dz) if dx.abs() > dz.abs() => if dx > 0.0 { "East" } else { "West" },
+                        (dx, dz) if dz.abs() > dx.abs() => if dz > 0.0 { "South" } else { "North" },
+                        _ => "Here"
+                    };
+                    println!("Direction: {}", direction);
+                } else {
+                    println!("Spawn point not set");
+                }
             }
             "stop" | "quit" | "exit" => {
                 bot.disconnect();
