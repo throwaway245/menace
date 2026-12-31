@@ -343,3 +343,35 @@ cargo build --release           # self-contained binary (assets embedded)
 ## License
 
 MIT OR Apache-2.0. Not affiliated with Mojang or Microsoft.
+
+## Recent Improvements
+
+### Web Interface Fixes
+- **Movement**: Fixed WASD input handling - movement now works correctly
+- **Hand rendering**: Fixed first-person hand to show items and empty hands properly (no more black blocks)
+- **Gamemode**: Block breaking now respects survival vs creative mode (no more instant break in survival)
+- **Optimistic updates**: Only remove blocks instantly in creative mode to prevent desync
+- **Break guard**: Prevented repeated break commands from resetting dig timer
+
+### Protocol Enhancements
+Added 12 new packet handlers for better entity/world interaction:
+- **SetHeadRotation (0x42)** - Independent head rotation for mobs
+- **EntityEvent (0x1C)** - Death/hurt/animation events
+- **ChangeDifficulty (0x0C)** - Server difficulty changes
+- **Explosion (0x1D)** - Explosion knockback and block destruction
+- **SetEntityMetadata (0x52)** - Entity metadata handling
+- **ChunkBiomes (0x0D)** - Biome data parsing
+- **PickupItem (0x67)** - Item collection animations
+- **Entity Animation (0x04)** - Arm swinging, critical hits, damage effects
+- **Set Block Destroy Stage (0x07)** - Crack overlay on blocks being broken by entities
+- **World Event (0x25)** - Global events like dispenser dispenses, ghast sounds, particles
+- **Entity Sound Effect (0x61)** - Sounds played at entity locations
+- **Sound Effect (0x62)** - Sounds played at fixed coordinates
+
+These handlers consume packet data correctly, preventing parser desync and ensuring the bot stays in sync with the server's world state.
+
+### Bug Fixes
+- **on_ground misread**: Fixed incorrect interpretation of teleport flags (bit 0 is X-relative, not on_ground)
+- **Game Event handling**: Now properly handles game event 3 (change game mode) to sync gamemode changes
+- **Player Abilities**: Creative mode bit now reflected in gamemode state
+- **Respawn packet**: Fixed parsing to handle all 1.20.1 fields correctly
