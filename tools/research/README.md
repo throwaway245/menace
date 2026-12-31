@@ -58,3 +58,25 @@ versus server-side translation bugs. They double as an executable reference for 
   heightmaps, path and player list as JSON for offline map rendering.
 
 Run them with `python3 -u` (they print a live packet/event transcript).
+
+## Skyblock / Survival investigation (Knight Network, 1.20.1 client)
+
+Symptom: `/skyblock` and `/survival` teleport the player (confirm + position
+accepted, keys granted on Skyblock), but the backend never sends chunk data
+(`0x24`) for the destination. After the join the backend goes silent for
+~60–90 s (no KeepAlive `0x23`, no Ping `0x32`), then emits a large burst of
+tab-list entries (`|slot_N`) and the proxy kicks with
+"An internal server connection error occurred" (Velocity's backend-timeout
+message).
+
+What was ruled out on the client side:
+- Missing Set Player Position after the teleport confirm → added in `43d0b4e`
+  (vanilla behaviour); symptom unchanged.
+- KeepAlive / Ping handling → both answered; the backend stops sending them
+  itself, which points at a stalled backend main thread rather than our replies.
+- Independent raw client (`knight_click_probe.py`, `SEQ=cmd:login …,cmd:skyblock,wait:60`)
+  shows the same kick, so this is not specific to Menace's client code.
+
+Conclusion so far: the stall is on the Skyblock/Survival backends (chunk
+generation/loading for the destination). Client-side changes cannot make the
+island load. Next steps would need Knight staff, or a 1.21.x client path.
