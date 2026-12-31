@@ -370,6 +370,21 @@ Added 12 new packet handlers for better entity/world interaction:
 
 These handlers consume packet data correctly, preventing parser desync and ensuring the bot stays in sync with the server's world state.
 
+### REPL Enhancements
+Added new commands for bot control and debugging:
+- **players** - List all online players with gamemode and latency
+- **time** - Show world time in human-readable format (day HH:MM)
+- **pos** - Detailed position info (coordinates, block, chunk, rotation)
+- **entities** - List nearby entities sorted by distance
+- **velocity** - Show current velocity and movement state
+- **inv** - Improved inventory display with named armor slots and hotbar
+
+### Web Client Improvements
+- Enhanced debug overlay with more information (gamemode name, XP level, world time, block coordinates)
+- Improved error messages with clearer troubleshooting steps
+- Better visual feedback for entity breaking animations
+- More informative status displays
+
 ### Bug Fixes
 - **on_ground misread**: Fixed incorrect interpretation of teleport flags (bit 0 is X-relative, not on_ground)
 - **Game Event handling**: Now properly handles game event 3 (change game mode) to sync gamemode changes
