@@ -2214,16 +2214,23 @@ function connect() {
   socket.onclose = () => {
     net.status = 'closed';
     setStatus('disconnected from the gateway');
-    if (net.hello) showError('the gateway closed the connection (is the bot still logged in?)');
+    if (net.hello) {
+      showError(
+        'Connection lost. The bot may have been kicked or logged out.\n' +
+        'Check the bot terminal for details.\n' +
+        'Refresh this page to reconnect if the bot is still running.'
+      );
+    }
   };
 
   socket.onerror = () => {
     setStatus('websocket error');
     if (!net.hello) {
       showError(
-        'Could not open a WebSocket to ' + url + '.\n' +
-        'Start the client with:  cargo run -p menace -- --server <host:port>\n' +
-        'and open the printed URL.'
+        'Could not connect to the gateway.\n\n' +
+        'Make sure the bot is running:\n' +
+        '  cargo run -p menace -- --server <host:port>\n\n' +
+        'Then open the URL printed by the bot.'
       );
     }
   };
