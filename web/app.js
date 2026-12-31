@@ -2330,8 +2330,10 @@ function onState(message) {
     // Follow the server, unless we are looking around ourselves right now —
     // without pointer lock the mouse is the only thing aiming, so snapping the
     // camera back would fight the player.
+    // When pointer lock is unavailable (fallback drag mode), extend the
+    // "recently aimed" window so the camera does not snap back between drags.
     const recentlyAimed = performance.now() < view.localUntil;
-    if (!pointer.locked && !recentlyAimed) {
+    if (!pointer.locked && !recentlyAimed && !pointer.fallback) {
       view.yaw = player.yaw;
       view.pitch = player.pitch;
     }
@@ -2753,8 +2755,13 @@ function doDig() {
   if (!hit) return;
   handSwingAt = performance.now();
   net.send({ t: 'break', x: hit.x, y: hit.y, z: hit.z });
-  // optimistic update so the world feels instant; the server echo confirms it
-  setBlock(hit.x, hit.y, hit.z, blocks.airState);
+  // Only do an optimistic removal in creative mode, where the server confirms
+  // the break instantly.  In survival the server needs time to complete the
+  // dig, and removing the block locally before the server agrees desyncs the
+  // world (the player sees air while the server still has the block).
+  if (player.gamemode === 1) {
+    setBlock(hit.x, hit.y, hit.z, blocks.airState);
+  }
 }
 
 function doPlace() {
@@ -3752,17 +3759,76 @@ function ensureHandProgram() {
   };
 }
 
+/// Check whether a name corresponds to an actual block in the world's block
+/// table (i.e. has real block textures). Items like swords, food, etc. are
+/// NOT blocks and should be drawn as 2D icons, not textured cubes.
+function isBlockName(name) {
+  if (!name) return false;
+  if (officialAtlas && officialAtlas.blocks[name]) return true;
+  // Also check the procedural texture path — blocks.names is filled from the
+  // server's block table message.
+  try {
+    if (blocks.names && blocks.names.indexOf(name) >= 0) return true;
+  } catch (e) { /* not ready yet */ }
+  return false;
+}
+
+/// Get the atlas slot for a 2D item icon, copying from items.png into the
+/// block atlas so the hand shader can sample it. Returns 0 if no icon exists.
+function itemIconSlot(name) {
+  if (!name || !itemAtlas) return 0;
+  const cacheKey = '__item_icon__:' + name;
+  const cached = textureSlotCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const tile = itemAtlas.tiles[name];
+  if (tile === undefined) return 0;
+  // Copy the 16x16 tile from items.png into a new atlas slot
+  const slot = atlasSlots++;
+  if (slot >= SLOTS_PER_ATLAS) return 0;
+  textureSlotCache.set(cacheKey, slot);
+  const dx = (slot % SLOTS_PER_ROW) * TEX_SIZE;
+  const dy = Math.floor(slot / SLOTS_PER_ROW) * TEX_SIZE;
+  const sx = (tile % SLOTS_PER_ROW) * TEX_SIZE;
+  const sy = Math.floor(tile / SLOTS_PER_ROW) * TEX_SIZE;
+  atlasCtx.drawImage(itemAtlas.img, sx, sy, TEX_SIZE, TEX_SIZE, dx, dy, TEX_SIZE, TEX_SIZE);
+  atlasDirty = true;
+  return slot;
+}
+
+/// Procedural arm/hand texture — a skin-toned rectangle used for the
+/// first-person arm when the player holds nothing or a non-block item.
+let armSlot = null;
+function getArmSlot() {
+  if (armSlot !== null) return armSlot;
+  const data = new Uint8ClampedArray(TEX_SIZE * TEX_SIZE * 4);
+  // Vanilla-style arm: mostly skin tone with slight shading
+  const skin = [198, 154, 102];
+  const dark = [162, 116, 72];
+  for (let y = 0; y < TEX_SIZE; y++) {
+    for (let x = 0; x < TEX_SIZE; x++) {
+      const o = (y * TEX_SIZE + x) * 4;
+      // Darken edges for a subtle 3D look
+      const edge = (x < 2 || x > 13 || y < 2 || y > 13) ? 0.78 : 1.0;
+      const c = edge < 1 ? dark : skin;
+      data[o] = c[0]; data[o+1] = c[1]; data[o+2] = c[2]; data[o+3] = 255;
+    }
+  }
+  armSlot = textureSlotFromImage('__arm__', data);
+  return armSlot;
+}
+
 function drawHand(dn) {
+  if (!handProgram) ensureHandProgram();
+
   const stack = player.hotbar[heldSlot];
   const name = slotNames[heldSlot] || itemNameOf(stack ? stack.id : 0);
-  if (!name || name === 'air' || (stack && !stack.count)) return;
-  if (!handProgram) ensureHandProgram();
+  const hasItem = name && name !== 'air' && stack && stack.count > 0;
+  const isBlock = hasItem && isBlockName(name);
 
   const now = performance.now();
   const swing = clamp((now - handSwingAt) / 300, 0, 1);
   const dip = Math.sin(swing * Math.PI);
   const aspect = canvas.height / canvas.width;
-  const size = 0.5;
   const yawR = -0.5 - dip * 0.8;
   const pitchR = 0.35 - dip * 0.55;
   const cy = Math.cos(yawR), sy = Math.sin(yawR);
@@ -3777,24 +3843,80 @@ function drawHand(dn) {
   const bright = (lc[0] + lc[1] + lc[2]) / 3;
 
   const verts = [];
-  for (let fi = 0; fi < 6; fi++) {
-    const f = FACES[fi];
-    const slot = fi === 0 ? textureSlotFor(name, 'top') : fi === 1 ? textureSlotFor(name, 'bottom') : textureSlotFor(name, 'side');
-    for (let k = 0; k < 6; k++) {
-      const c = f.v[QUAD_ORDER[k]];
-      const lx = c[0] * 2 - 1, ly = c[1] * 2 - 1, lz = c[2] * 2 - 1;
-      // rotate around Y (yaw) then X (pitch), like the game's view model
-      const rx = lx * cy + lz * sy;
-      const rz = -lx * sy + lz * cy;
-      const ry = ly * cp - rz * sp;
-      const rz2 = ly * sp + rz * cp;
-      const u = faceUv(f.axis, c);
-      verts.push(
-        ox + rx * size * aspect,
-        oy + ry * size,
-        0.5,
-        u[0], u[1], slot, f.shade,
-      );
+
+  // --- draw the arm (always visible, like vanilla)
+  {
+    const armSize = 0.32;
+    const armOx = ox - 0.08;
+    const armOy = oy + 0.15;
+    const slot = getArmSlot();
+    // Only draw front face of the arm (a flat quad facing the camera)
+    // plus top and side for a boxy look
+    for (let fi = 0; fi < 6; fi++) {
+      const f = FACES[fi];
+      for (let k = 0; k < 6; k++) {
+        const c = f.v[QUAD_ORDER[k]];
+        const lx = c[0] * 2 - 1, ly = c[1] * 2 - 1, lz = c[2] * 2 - 1;
+        const rx = lx * cy + lz * sy;
+        const rz = -lx * sy + lz * cy;
+        const ry = ly * cp - rz * sp;
+        const u = faceUv(f.axis, c);
+        verts.push(
+          armOx + rx * armSize * aspect * 0.7,
+          armOy + ry * armSize,
+          0.5,
+          u[0], u[1], slot, f.shade * 0.95,
+        );
+      }
+    }
+  }
+
+  // --- draw the held item on top of the arm
+  if (hasItem) {
+    if (isBlock) {
+      // Block item: draw the full textured cube (original behaviour)
+      const size = 0.5;
+      for (let fi = 0; fi < 6; fi++) {
+        const f = FACES[fi];
+        const slot = fi === 0 ? textureSlotFor(name, 'top') : fi === 1 ? textureSlotFor(name, 'bottom') : textureSlotFor(name, 'side');
+        for (let k = 0; k < 6; k++) {
+          const c = f.v[QUAD_ORDER[k]];
+          const lx = c[0] * 2 - 1, ly = c[1] * 2 - 1, lz = c[2] * 2 - 1;
+          const rx = lx * cy + lz * sy;
+          const rz = -lx * sy + lz * cy;
+          const ry = ly * cp - rz * sp;
+          const u = faceUv(f.axis, c);
+          verts.push(
+            ox + rx * size * aspect,
+            oy + ry * size,
+            0.5,
+            u[0], u[1], slot, f.shade,
+          );
+        }
+      }
+    } else {
+      // Non-block item: draw the 2D icon as a flat quad facing the camera
+      const iconSlot = itemIconSlot(name);
+      if (iconSlot) {
+        const iconSize = 0.35;
+        const ix = ox, iy = oy - 0.05;
+        // A quad facing the camera (z = 0.5 plane)
+        const hw = iconSize * aspect * 0.5;
+        const hh = iconSize * 0.5;
+        // Two triangles for the quad: bl, br, tr, bl, tr, tl
+        const corners = [
+          [ix - hw, iy - hh], [ix + hw, iy - hh],
+          [ix + hw, iy + hh], [ix - hw, iy + hh],
+        ];
+        const uvs = [[0, 1], [1, 1], [1, 0], [0, 0]];
+        const idx = [0, 1, 2, 0, 2, 3];
+        for (const i of idx) {
+          verts.push(
+            corners[i][0], corners[i][1], 0.5,
+            uvs[i][0], uvs[i][1], iconSlot, 1.0,
+          );
+        }
+      }
     }
   }
 
