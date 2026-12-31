@@ -441,7 +441,7 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("place <x> <y> <z> [top|bottom|north|south|west|east]");
                 println!("look <yaw> <pitch>");
                 println!("input <w|a|s|d> [stop]");
-                println!("jump | respawn | status | players | time | pos | entities | velocity | look | health | weather | abilities | dimension | biome | help | stats | compass | block | chunk | spawn | tp <x> <y> <z> | say <message> | /<command> | stop");
+                println!("jump | respawn | status | players | time | pos | entities | velocity | look | health | weather | abilities | dimension | biome | help | stats | compass | block | chunk | spawn | tp <x> <y> <z> | say <message> | /<command> | clear | version | stop");
                 println!("slot <0-8>      select a hotbar slot");
                 println!("use             right-click with the held item (opens menus)");
                 println!("block <x> <y> <z>   which block is at a position");
@@ -744,6 +744,15 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 } else {
                     println!("usage: tp <x> <y> <z>");
                 }
+            }
+            "clear" => {
+                // Clear screen using ANSI escape codes
+                print!("\x1B[2J\x1B[1;1H");
+            }
+            "version" => {
+                println!("Menace Minecraft Client");
+                println!("Version: 1.20.1 (protocol 763)");
+                println!("Built with Rust");
             }
             "input" => {
                 let input = match args.first().copied().unwrap_or("") {
