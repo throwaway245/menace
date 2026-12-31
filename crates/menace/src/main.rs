@@ -441,7 +441,7 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("place <x> <y> <z> [top|bottom|north|south|west|east]");
                 println!("look <yaw> <pitch>");
                 println!("input <w|a|s|d> [stop]");
-                println!("jump | respawn | status | players | time | pos | entities | velocity | look | health | weather | abilities | dimension | biome | help | stats | compass | block | chunk | spawn | tp <x> <y> <z> | say <message> | /<command> | clear | version | stop");
+                println!("jump | respawn | status | players | time | pos | entities | velocity | look | health | weather | abilities | dimension | biome | help | stats | compass | block | chunk | spawn | tp <x> <y> <z> | say <message> | /<command> | clear | version | light | stop");
                 println!("slot <0-8>      select a hotbar slot");
                 println!("use             right-click with the held item (opens menus)");
                 println!("block <x> <y> <z>   which block is at a position");
@@ -753,6 +753,21 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("Menace Minecraft Client");
                 println!("Version: 1.20.1 (protocol 763)");
                 println!("Built with Rust");
+            }
+            "light" => {
+                let state = bot.state();
+                let world = bot.world();
+                let (bx, by, bz) = (
+                    state.position.x.floor() as i32,
+                    state.position.y.floor() as i32,
+                    state.position.z.floor() as i32
+                );
+                
+                // Note: Light level calculation would require tracking light data
+                // For now, show position info
+                println!("Block position: ({}, {}, {})", bx, by, bz);
+                println!("Light level tracking not yet implemented");
+                println!("Tip: Light levels affect mob spawning and crop growth");
             }
             "input" => {
                 let input = match args.first().copied().unwrap_or("") {
