@@ -441,7 +441,7 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("place <x> <y> <z> [top|bottom|north|south|west|east]");
                 println!("look <yaw> <pitch>");
                 println!("input <w|a|s|d> [stop]");
-                println!("jump | respawn | status | players | time | pos | entities | velocity | look | health | weather | abilities | dimension | biome | help | stats | compass | block | chunk | stop");
+                println!("jump | respawn | status | players | time | pos | entities | velocity | look | health | weather | abilities | dimension | biome | help | stats | compass | block | chunk | say <message> | /<command> | stop");
                 println!("slot <0-8>      select a hotbar slot");
                 println!("use             right-click with the held item (opens menus)");
                 println!("block <x> <y> <z>   which block is at a position");
@@ -700,6 +700,16 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 let local_x = ((bx % 16) + 16) % 16;
                 let local_z = ((bz % 16) + 16) % 16;
                 println!("Position in Chunk: ({}, {})", local_x, local_z);
+            }
+            cmd if cmd.starts_with("say ") => {
+                let message = &cmd[4..];
+                bot.say(message);
+                println!("Sent: {}", message);
+            }
+            cmd if cmd.starts_with("/") => {
+                let command = &cmd[1..];
+                bot.perform(command);
+                println!("Sent command: /{}", command);
             }
             "input" => {
                 let input = match args.first().copied().unwrap_or("") {
@@ -1210,6 +1220,16 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 let local_x = ((bx % 16) + 16) % 16;
                 let local_z = ((bz % 16) + 16) % 16;
                 println!("Position in Chunk: ({}, {})", local_x, local_z);
+            }
+            cmd if cmd.starts_with("say ") => {
+                let message = &cmd[4..];
+                bot.say(message);
+                println!("Sent: {}", message);
+            }
+            cmd if cmd.starts_with("/") => {
+                let command = &cmd[1..];
+                bot.perform(command);
+                println!("Sent command: /{}", command);
             }
             "stop" | "quit" | "exit" => {
                 bot.disconnect();
