@@ -441,7 +441,7 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("place <x> <y> <z> [top|bottom|north|south|west|east]");
                 println!("look <yaw> <pitch>");
                 println!("input <w|a|s|d> [stop]");
-                println!("jump | respawn | status | players | time | pos | entities | velocity | look | stop");
+                println!("jump | respawn | status | players | time | pos | entities | velocity | look | health | stop");
                 println!("slot <0-8>      select a hotbar slot");
                 println!("use             right-click with the held item (opens menus)");
                 println!("block <x> <y> <z>   which block is at a position");
@@ -480,6 +480,25 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 let yaw = number(0).unwrap_or(0.0) as f32;
                 let pitch = number(1).unwrap_or(0.0) as f32;
                 bot.look(yaw, pitch);
+            }
+            "health" => {
+                let state = bot.state();
+                let hearts = (state.health / 2.0).ceil() as i32;
+                let half_hearts = (state.health % 2.0 > 0.5) as i32;
+                let food_drums = (state.food / 2) as i32;
+                let food_half = (state.food % 2) as i32;
+                
+                println!("Health: {:.1}/20 ({} hearts{})", state.health, hearts, if half_hearts > 0 { " + half" } else { "" });
+                println!("Food: {}/20 ({} drums{})", state.food, food_drums, if food_half > 0 { " + half" } else { "" });
+                println!("Saturation: {:.1}", state.saturation);
+                println!("XP Level: {}", state.xp_level);
+                
+                if state.health <= 6.0 {
+                    println!("⚠ Low health!");
+                }
+                if state.food <= 6 {
+                    println!("⚠ Low food!");
+                }
             }
             "input" => {
                 let input = match args.first().copied().unwrap_or("") {
@@ -770,6 +789,25 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                     }
                 }
                 println!("Not looking at any block (air for 6+ blocks)");
+            }
+            "health" => {
+                let state = bot.state();
+                let hearts = (state.health / 2.0).ceil() as i32;
+                let half_hearts = (state.health % 2.0 > 0.5) as i32;
+                let food_drums = (state.food / 2) as i32;
+                let food_half = (state.food % 2) as i32;
+                
+                println!("Health: {:.1}/20 ({} hearts{})", state.health, hearts, if half_hearts > 0 { " + half" } else { "" });
+                println!("Food: {}/20 ({} drums{})", state.food, food_drums, if food_half > 0 { " + half" } else { "" });
+                println!("Saturation: {:.1}", state.saturation);
+                println!("XP Level: {}", state.xp_level);
+                
+                if state.health <= 6.0 {
+                    println!("⚠ Low health!");
+                }
+                if state.food <= 6 {
+                    println!("⚠ Low food!");
+                }
             }
             "stop" | "quit" | "exit" => {
                 bot.disconnect();
