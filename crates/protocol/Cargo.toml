@@ -12,3 +12,4 @@ flate2.workspace = true
 aes.workspace = true
 rsa.workspace = true
 sha1.workspace = true
+getrandom = "0.2"
