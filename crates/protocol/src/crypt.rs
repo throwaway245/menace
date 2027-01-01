@@ -176,12 +176,8 @@ impl rsa::rand_core::RngCore for OsRng {
         ((self.next_u32() as u64) << 32) | self.next_u32() as u64
     }
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        if let Ok(b) = random_bytes(dest.len()) {
-            dest.copy_from_slice(&b);
-        } else {
-            let b = fallback_random(dest.len(), 0xC0FFEE);
-            dest.copy_from_slice(&b);
-        }
+        let b = random_bytes(dest.len()).expect("OS random should always work");
+        dest.copy_from_slice(&b);
     }
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), rsa::rand_core::Error> {
         self.fill_bytes(dest);
