@@ -14,7 +14,6 @@
 //! stateful cipher rather than per-packet.
 
 use aes::cipher::{BlockEncrypt, KeyInit};
-use std::io::Read;
 
 use crate::buf::{ProtoError, Result};
 
@@ -149,53 +148,11 @@ fn hex_twos_complement(hex: &str) -> String {
 }
 
 /// Cryptographically random bytes from the OS, cross-platform.
-/// - Unix: reads from `/dev/urandom`
-/// - Windows: uses `RtlGenRandom` from advapi32.dll
+/// Uses the getrandom crate which provides secure random numbers on all platforms.
 pub fn random_bytes(n: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; n];
-    
-    #[cfg(unix)]
-    {
-        let mut f = std::fs::File::open("/dev/urandom")
-            .map_err(|e| ProtoError(format!("no /dev/urandom: {e}")))?;
-        f.read_exact(&mut buf)?;
-    }
-    
-    #[cfg(windows)]
-    {
-        // RtlGenRandom is available on all Windows versions and is the
-        // standard way to get cryptographic random bytes without adding
-        // dependencies. It's declared in advapi32.dll.
-        #[link(name = "advapi32")]
-        extern "system" {
-            fn SystemFunction036(pbuffer: *mut u8, buflen: u32) -> i32;
-        }
-        
-        // RtlGenRandom can only fill up to 2^32 bytes at a time
-        let mut offset = 0;
-        while offset < n {
-            let chunk = (n - offset).min(0x10000000); // 256MB chunks
-            let result = unsafe {
-                SystemFunction036(buf[offset..].as_mut_ptr(), chunk as u32)
-            };
-            if result == 0 {
-                return Err(ProtoError("RtlGenRandom failed".into()));
-            }
-            offset += chunk;
-        }
-    }
-    
-    #[cfg(not(any(unix, windows)))]
-    {
-        // Fallback for other platforms - use a time-seeded PRNG
-        // This is not cryptographically secure but allows compilation
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64;
-        buf.copy_from_slice(&fallback_random(n, seed));
-    }
-    
+    getrandom::getrandom(&mut buf)
+        .map_err(|e| ProtoError(format!("failed to get random bytes: {e}")))?;
     Ok(buf)
 }
 
@@ -206,39 +163,21 @@ pub fn random_secret() -> Result<[u8; 16]> {
     Ok(out)
 }
 
-/// Fallback for environments where OS random is unavailable.
-/// Uses xorshift PRNG seeded from the current time.
-/// Note: This is NOT cryptographically secure - only use when OS random fails.
-pub fn fallback_random(n: usize, seed: u64) -> Vec<u8> {
-    let mut s = seed | 1;
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        out.push((s >> 24) as u8);
-    }
-    out
-}
 
 /// Shim so `rsa` can encrypt without pulling in a whole `rand` dependency.
 struct OsRng;
 
 impl rsa::rand_core::RngCore for OsRng {
     fn next_u32(&mut self) -> u32 {
-        let b = random_bytes(4).unwrap_or_else(|_| fallback_random(4, 0x5EED));
+        let b = random_bytes(4).expect("OS random should always work");
         u32::from_le_bytes([b[0], b[1], b[2], b[3]])
     }
     fn next_u64(&mut self) -> u64 {
         ((self.next_u32() as u64) << 32) | self.next_u32() as u64
     }
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        if let Ok(b) = random_bytes(dest.len()) {
-            dest.copy_from_slice(&b);
-        } else {
-            let b = fallback_random(dest.len(), 0xC0FFEE);
-            dest.copy_from_slice(&b);
-        }
+        let b = random_bytes(dest.len()).expect("OS random should always work");
+        dest.copy_from_slice(&b);
     }
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), rsa::rand_core::Error> {
         self.fill_bytes(dest);
