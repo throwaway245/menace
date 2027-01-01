@@ -149,6 +149,9 @@ pub struct PlayerState {
     /// The block the bot is currently digging in survival mode, with progress
     /// 0..1 — the web viewer draws the matching crack overlay from it.
     pub digging: Option<(i32, i32, i32, f32)>,
+    /// Block being broken by another entity (not the bot), with stage 0-9.
+    /// None when no entity is breaking a block.
+    pub breaking_block: Option<(i32, i32, i32, u8)>,
     pub held_slot: i8,
     pub xp_level: i32,
     pub alive: bool,
@@ -201,6 +204,11 @@ impl Default for PlayerState {
             world_time: 0,
             world_age: 0,
             digging: None,
+            breaking_block: None,
+            raining: false,
+            rain_level: 0.0,
+            thundering: false,
+            thunder_level: 0.0,
             held_slot: 0,
             xp_level: 0,
             alive: true,

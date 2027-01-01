@@ -2214,16 +2214,23 @@ function connect() {
   socket.onclose = () => {
     net.status = 'closed';
     setStatus('disconnected from the gateway');
-    if (net.hello) showError('the gateway closed the connection (is the bot still logged in?)');
+    if (net.hello) {
+      showError(
+        'Connection lost. The bot may have been kicked or logged out.\n' +
+        'Check the bot terminal for details.\n' +
+        'Refresh this page to reconnect if the bot is still running.'
+      );
+    }
   };
 
   socket.onerror = () => {
     setStatus('websocket error');
     if (!net.hello) {
       showError(
-        'Could not open a WebSocket to ' + url + '.\n' +
-        'Start the client with:  cargo run -p menace -- --server <host:port>\n' +
-        'and open the printed URL.'
+        'Could not connect to the gateway.\n\n' +
+        'Make sure the bot is running:\n' +
+        '  cargo run -p menace -- --server <host:port>\n\n' +
+        'Then open the URL printed by the bot.'
       );
     }
   };
@@ -2293,7 +2300,8 @@ const player = {
   container: null,
   entities: [],
   players: [],      // tab list: name, gamemode, latency, display
-  received: false,
+    breaking_block: null,
+received: false,
 };
 
 function onState(message) {
@@ -2314,6 +2322,7 @@ function onState(message) {
   player.time = p.time ?? 0;
   player.worldAge = p.world_age ?? (player.worldAge || 0);
   player.digging = Array.isArray(p.digging) ? p.digging : null;
+  player.breaking_block = Array.isArray(p.breaking_block) ? p.breaking_block : null;
   player.xpLevel = p.xp_level ?? 0;
   player.entityId = p.entity_id ?? null;
   player.received = true;
@@ -3071,15 +3080,24 @@ function updateDebug() {
   const state = net.lastState;
   if (!state) return;
   const p = player.pos;
+  const gmNames = ['survival', 'creative', 'adventure', 'spectator'];
+  const gmName = gmNames[player.gamemode] || 'unknown';
+  const timeOfDay = state.time % 24000;
+  const hours = Math.floor((timeOfDay / 1000 + 6) % 24);
+  const minutes = Math.floor((timeOfDay % 1000) * 60 / 1000);
   debugEl.textContent =
     `${fps} fps\n` +
     `xyz ${p.x.toFixed(2)} ${p.y.toFixed(2)} ${p.z.toFixed(2)}\n` +
+    `block ${Math.floor(p.x)} ${Math.floor(p.y)} ${Math.floor(p.z)}\n` +
     `chunk ${Math.floor(p.x / 16)} ${Math.floor(p.z / 16)}  ` +
     `loaded ${world.chunks.size}\n` +
     `ping ${state.ping}ms  tick ${state.tick}\n` +
-    `hp ${player.health}  food ${player.food}  gm ${player.gamemode}\n` +
-    `mode ${player.flying ? 'flying' : player.onGround ? 'ground' : 'air'}  ` +
-    `entities ${player.entities.length}\n` +
+    `hp ${player.health.toFixed(1)}  food ${player.food}  xp ${player.xpLevel}\n` +
+    `mode ${gmName}${player.flying ? ' (flying)' : ''}  ` +
+    `${player.onGround ? 'ground' : 'air'}\n` +
+    `time day ${Math.floor(state.world_age / 24000)} ${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}\n` +
+    `${player.raining ? (player.thundering ? '⛈ Thunderstorm' : '🌧 Raining') : '☀ Clear'}\n` +
+    `entities ${player.entities.length}  ` +
     `online ${player.players.length}` +
     (player.players.length
       ? `: ${player.players
@@ -3094,6 +3112,7 @@ function updateDebug() {
         ` @ ${targetBlock.x} ${targetBlock.y} ${targetBlock.z}`
       : '\nlooking at —');
 }
+
 
 // ------------------------------------------------------------------ main loop
 let lastFrame = performance.now();
@@ -3502,9 +3521,16 @@ function draw() {
     gl.disable(gl.BLEND);
   }
 
-  // --- block-break cracks on whatever the bot is digging
+    // --- block-break cracks on whatever the bot is digging
   if (alphaProgram && player.digging && !topDown.on) {
-    drawCracks(viewProj, dn, eye);
+    drawCracks(viewProj, dn, eye, player.digging);
+  }
+  // --- block-break cracks from other entities
+  if (alphaProgram && player.breaking_block && !topDown.on) {
+    const [bx, by, bz, bstage] = player.breaking_block;
+    // Convert stage (0-9) to progress (0.0-1.0)
+    const bprogress = bstage / 10.0;
+    drawCracks(viewProj, dn, eye, [bx, by, bz, bprogress]);
   }
 
   // --- entities: textured mobs and players, lit by their local light
@@ -3634,8 +3660,8 @@ void main() {
   };
 }
 
-function drawCracks(viewProj, dn, eye) {
-  const [dx, dy, dz, progress] = player.digging;
+function drawCracks(viewProj, dn, eye, diggingData) {
+  const [dx, dy, dz, progress] = diggingData;
   if (!(progress >= 0) || progress >= 1) return;
   const stage = Math.max(0, Math.min(9, Math.floor(progress * 10)));
   if (!crackTex) makeCrackTexture();

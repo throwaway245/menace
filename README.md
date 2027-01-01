@@ -29,7 +29,7 @@ Works today, against a vanilla **1.20.1 (protocol 763)** server:
 
 * offline-mode login, compression, AES/CFB8 encryption handshake with RSA key exchange
 * Microsoft/Xbox online login — device-code sign-in, Xbox Live → XSTS → Minecraft
-  profile, the Mojang session join, then the encrypted login; `--online`
+  profile, the Mojang session join, then the encrypted login; `--online --client-id <ID>`
 * chunk data + light + block entities, palette decoding, world storage
 * movement (walk / sprint / sneak / jump / fly), server-side position corrections
 * digging (survival break times *and* creative instant break), placing, hotbar, creative inventory
@@ -101,26 +101,21 @@ settings and gamerules.
 
 ### Microsoft online mode
 
-To use a Microsoft account against an `online-mode=true` server:
+With no `--client-id`, `--online` fails with clear registration instructions. To use a
+Microsoft account against an `online-mode=true` server, register your own Entra ID
+(Azure AD) app and pass it:
 
 ```bash
-cargo run --release -p menace -- --online --server play.example.net:25565
+cargo run --release -p menace -- --online --client-id <APP-ID> --server play.example.net:25565
+# or: MENACE_CLIENT_ID=<APP-ID> cargo run --release -p menace -- --online --server play.example.net:25565
 ```
-
-That's it — menace ships with a built-in OAuth client ID (from Prism Launcher), so
-you don't need to register your own Azure app. Just run with `--online`, and you'll
-be prompted to sign in with your Microsoft account via the device-code flow.
-
-If you prefer to use your own Azure app registration (or the built-in one stops
-working), you can override it with `--client-id <APP-ID>`, the `MENACE_CLIENT_ID`
-environment variable, or put `{"client_id": "<ID>"}` in `~/.config/menace/config.json`.
 
 It signs you in with the OAuth 2.0 **device-code flow**: the CLI prints a URL and a
 short code, you sign in from any browser (a consumer Microsoft account — the
 `XboxLive.signin` scope rejects work/school accounts), and the CLI polls for the result.
 No redirect URI, no client secret and no local web server are needed.
 
-**Custom app registration (optional, about 5 minutes):**
+App registration (about 5 minutes):
 
 1. Open https://portal.azure.microsoft.com/ → **Microsoft Entra ID** → **App registrations**
    → **New registration**.
@@ -348,3 +343,88 @@ cargo build --release           # self-contained binary (assets embedded)
 ## License
 
 MIT OR Apache-2.0. Not affiliated with Mojang or Microsoft.
+
+## Recent Improvements
+
+### Web Interface Fixes
+- **Movement**: Fixed WASD input handling - movement now works correctly
+- **Hand rendering**: Fixed first-person hand to show items and empty hands properly (no more black blocks)
+- **Gamemode**: Block breaking now respects survival vs creative mode (no more instant break in survival)
+- **Optimistic updates**: Only remove blocks instantly in creative mode to prevent desync
+- **Break guard**: Prevented repeated break commands from resetting dig timer
+
+### Protocol Enhancements
+Added 12 new packet handlers for better entity/world interaction:
+- **SetHeadRotation (0x42)** - Independent head rotation for mobs
+- **EntityEvent (0x1C)** - Death/hurt/animation events
+- **ChangeDifficulty (0x0C)** - Server difficulty changes
+- **Explosion (0x1D)** - Explosion knockback and block destruction
+- **SetEntityMetadata (0x52)** - Entity metadata handling
+- **ChunkBiomes (0x0D)** - Biome data parsing
+- **PickupItem (0x67)** - Item collection animations
+- **Entity Animation (0x04)** - Arm swinging, critical hits, damage effects
+- **Set Block Destroy Stage (0x07)** - Crack overlay on blocks being broken by entities
+- **World Event (0x25)** - Global events like dispenser dispenses, ghast sounds, particles
+- **Entity Sound Effect (0x61)** - Sounds played at entity locations
+- **Sound Effect (0x62)** - Sounds played at fixed coordinates
+
+These handlers consume packet data correctly, preventing parser desync and ensuring the bot stays in sync with the server's world state.
+
+### REPL Enhancements
+Added comprehensive command suite for bot control and debugging:
+
+**Movement:**
+- `forward`, `back`, `left`, `right`, `jump`, `sprint`, `stop_sprint`
+- `look <yaw> <pitch>` - Set bot's look direction
+- `tp <x> <y> <z>` - Teleport to coordinates (requires creative/op)
+
+**Actions:**
+- `dig <x> <y> <z>` - Dig a block
+- `place <x> <y> <z> <face>` - Place a block
+- `attack <entity_id>` - Attack an entity
+- `use` - Use item in hand
+- `respawn` - Respawn after death
+- `slot <0-8>` - Select hotbar slot
+- `swap_hand` - Swap main/off hand items
+
+**Information:**
+- `status` - Show basic bot status
+- `pos` - Detailed position info (coordinates, block, chunk, rotation)
+- `players` - List all online players with gamemode and latency
+- `entities` - List nearby entities sorted by distance
+- `inv` - Inventory display with named armor slots and hotbar
+- `time` - Show world time in human-readable format (day HH:MM)
+- `weather` - Show current weather conditions
+- `health` - Show health, food, saturation, and XP level
+- `dimension` - Show dimension and spawn point
+- `biome` - Show current biome
+- `velocity` - Show velocity and movement state
+- `look` - Show what block the bot is looking at
+- `abilities` - Show gamemode abilities and permissions
+- `compass` - Show facing direction (N/S/E/W)
+- `block` - Show block information at feet/head level
+- `chunk` - Show current chunk information
+- `spawn` - Show spawn point location and distance
+- `stats` - Comprehensive bot and world statistics
+- `help` - Display all available commands
+
+**Communication:**
+- `say <message>` - Send chat message
+- `/<command>` - Run server command (e.g., /gamemode creative)
+
+**Utility:**
+- `clear` - Clear REPL screen
+- `version` - Show bot version
+- `stop` - Disconnect and exit
+
+### Web Client Improvements
+- Enhanced debug overlay with more information (gamemode name, XP level, world time, block coordinates)
+- Improved error messages with clearer troubleshooting steps
+- Better visual feedback for entity breaking animations
+- More informative status displays
+
+### Bug Fixes
+- **on_ground misread**: Fixed incorrect interpretation of teleport flags (bit 0 is X-relative, not on_ground)
+- **Game Event handling**: Now properly handles game event 3 (change game mode) to sync gamemode changes
+- **Player Abilities**: Creative mode bit now reflected in gamemode state
+- **Respawn packet**: Fixed parsing to handle all 1.20.1 fields correctly

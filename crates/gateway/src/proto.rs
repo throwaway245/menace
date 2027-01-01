@@ -182,6 +182,18 @@ pub fn encode_state(
             },
         )
         .with(
+            "breaking_block",
+            match player.breaking_block {
+                Some((x, y, z, stage)) => Json::Array(vec![
+                    Json::Int(x as i64),
+                    Json::Int(y as i64),
+                    Json::Int(z as i64),
+                    Json::Int(stage as i64),
+                ]),
+                None => Json::Null,
+            },
+        )
+        .with(
             "hotbar",
             Json::Array(
                 player

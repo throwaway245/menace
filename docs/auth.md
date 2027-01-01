@@ -10,25 +10,11 @@ renderer happens to be a browser window.
 > server that has dropped 1.20.1 will refuse the handshake — nothing we can
 > do client-side except update the protocol, which is future work.
 
-## 1. No setup needed
+## 1. One-time setup: register an app (the operator's job)
 
-menace ships with a built-in OAuth client ID (from Prism Launcher), so you
-don't need to register your own Azure app.  Just run:
-
-```
-$ menace --online --server hypixel.net
-```
-
-If the built-in client ID ever stops working (or you prefer to use your own),
-you can override it with any of these (first match wins):
-
-- `menace --online --client-id <ID>`
-- the `MENACE_CLIENT_ID` environment variable
-- `~/.config/menace/config.json` containing `{"client_id": "<ID>"}`
-
-### Custom app registration (optional, about 5 minutes)
-
-If you want to use your own Entra ID (Azure AD) app registration:
+Mojang's API requires every third-party client to present its own Entra ID
+(Azure AD) app registration.  menace does **not** ship a client id — you
+register one (about 5 minutes, free):
 
 1. Open <https://portal.azure.com> → *App registrations* → *New
    registration*.
@@ -41,7 +27,13 @@ If you want to use your own Entra ID (Azure AD) app registration:
 4. Apps created after May 2023 additionally need Mojang's approval for the
    Minecraft API (<https://aka.ms/mce-reviewappid>).  Until it is approved,
    sign-in works but the profile request returns an error.
-5. Copy the *Application (client) ID* and pass it with `--client-id <ID>`.
+5. Copy the *Application (client) ID*.
+
+Make it available to menace in any of these ways (first match wins):
+
+- `menace --online --client-id <ID>`
+- the `MENACE_CLIENT_ID` environment variable
+- `~/.config/menace/config.json` containing `{"client_id": "<ID>"}`
 
 ## 2. Sign in (once)
 

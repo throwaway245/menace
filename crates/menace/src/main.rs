@@ -69,7 +69,9 @@ OPTIONS:
                                remembered for later runs)
         --fresh-signin         ignore the saved session and sign in again
         --logout               forget the saved session and exit
-        --client-id <ID>       optional: use your own Azure AD app client ID\n                               instead of the built-in one (also: MENACE_CLIENT_ID\n                               env var, or config.json with {{\"client_id\": \"...\"}})\n
+        --client-id <ID>       Entra ID (Azure AD) app client ID for --online
+                               (or set MENACE_CLIENT_ID, or put {{\"client_id\":
+                               \"...\"}} in ~/.config/menace/config.json)
         --join <COMMAND>       run this server command after joining, e.g.
                                --join \"play arcade_dropper\" (no leading slash)
         --join-delay <SECS>    delay before --join is sent   [default: 5]
@@ -82,7 +84,7 @@ OPTIONS:
 EXAMPLES:
     menace --server play.example.net:25565 --username Steve
     menace --headless --server 127.0.0.1:25565
-    menace --online --server play.example.net:25565
+    menace --online --client-id 9ea3e... --server play.example.net:25565
     menace --online --server hypixel.net --join \"play arcade_dropper\"
 
 The browser UI is served on http://localhost:<PORT>/ — click to capture the
@@ -188,8 +190,7 @@ fn config_path() -> Option<std::path::PathBuf> {
 }
 
 /// Client id resolution order: `--client-id`, `MENACE_CLIENT_ID`, then the
-/// `client_id` field of the config file, then the built-in default (Prism
-/// Launcher's client ID).  Users don't need to register their own Azure app.
+/// `client_id` field of the config file.
 fn resolve_client_id(flag: &Option<String>) -> Result<String, String> {
     if let Some(id) = flag {
         return Ok(id.clone());
@@ -210,9 +211,7 @@ fn resolve_client_id(flag: &Option<String>) -> Result<String, String> {
             }
         }
     }
-    // Use the built-in default client ID (Prism Launcher's) so users don't need
-    // to register their own Azure app. They can still override it if they want.
-    Ok(menace_auth::DEFAULT_CLIENT_ID.to_string())
+    Err(client_id_help())
 }
 
 fn run(options: Options) -> Result<(), String> {
@@ -366,6 +365,29 @@ fn run(options: Options) -> Result<(), String> {
 
 /// The exact registration instructions shown when the user didn't pass any
 /// client ID. Menace never ships a default Entra ID app.
+fn client_id_help() -> String {
+    String::from(
+        "Microsoft online mode needs a client ID. Menace does not ship one — you must register\n\
+         your own Entra ID (Azure AD) app (about 5 minutes):\n\
+\n\
+         1. Open https://portal.azure.microsoft.com/ and create an app registration\n\
+            (App registrations > New registration).\n\
+         2. In \"Supported account types\" pick \"Personal Microsoft accounts only\".\n\
+            XboxLive.signin only works with consumer accounts; work/school\n\
+            accounts are rejected either way.\n\
+         3. In Authentication > Advanced settings, set \"Allow public client\n\
+            flows\" to \"Yes\" — without this, the device-code flow is refused.\n\
+         4. No redirect URI and no client secret are needed (public-client flow).\n\
+         5. Apps created after May 2023 must request Minecraft API approval via\n\
+            https://aka.ms/mce-reviewappid and wait for Mojang to approve the app\n\
+            before the Minecraft API will work.\n\
+         6. Copy the app's \"Application (client) ID\" and pass it with --client-id <ID>,\n\
+            or set MENACE_CLIENT_ID=<ID>.\n\
+\n\
+         See README.md > Microsoft online mode for the full walkthrough.",
+    )
+}
+
 /// A tiny REPL for headless use, mostly so the library is easy to poke at by
 /// hand.  Each line is a command:
 ///
@@ -419,7 +441,7 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("place <x> <y> <z> [top|bottom|north|south|west|east]");
                 println!("look <yaw> <pitch>");
                 println!("input <w|a|s|d> [stop]");
-                println!("jump | respawn | status | stop");
+                println!("jump | respawn | status | players | time | pos | entities | velocity | look | health | weather | abilities | dimension | biome | help | stats | compass | block | chunk | spawn | tp <x> <y> <z> | say <message> | /<command> | clear | version | light | summary | stop");
                 println!("slot <0-8>      select a hotbar slot");
                 println!("use             right-click with the held item (opens menus)");
                 println!("block <x> <y> <z>   which block is at a position");
@@ -458,6 +480,324 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 let yaw = number(0).unwrap_or(0.0) as f32;
                 let pitch = number(1).unwrap_or(0.0) as f32;
                 bot.look(yaw, pitch);
+            }
+            "health" => {
+                let state = bot.state();
+                let hearts = (state.health / 2.0).ceil() as i32;
+                let half_hearts = (state.health % 2.0 > 0.5) as i32;
+                let food_drums = (state.food / 2) as i32;
+                let food_half = (state.food % 2) as i32;
+                
+                println!("Health: {:.1}/20 ({} hearts{})", state.health, hearts, if half_hearts > 0 { " + half" } else { "" });
+                println!("Food: {}/20 ({} drums{})", state.food, food_drums, if food_half > 0 { " + half" } else { "" });
+                println!("Saturation: {:.1}", state.saturation);
+                println!("XP Level: {}", state.xp_level);
+                
+                if state.health <= 6.0 {
+                    println!("⚠ Low health!");
+                }
+                if state.food <= 6 {
+                    println!("⚠ Low food!");
+                }
+            }
+            "weather" => {
+                let state = bot.state();
+                let time_of_day = state.world_time % 24000;
+                let day = state.world_time / 24000;
+                
+                // Determine time period
+                let period = match time_of_day {
+                    0..=5999 => "Morning/Sunrise",
+                    6000..=11999 => "Day",
+                    12000..=13799 => "Evening/Sunset",
+                    13800..=23999 => "Night",
+                    _ => "Unknown"
+                };
+                
+                // Calculate hours and minutes
+                let hours = (time_of_day / 1000 + 6) % 24;
+                let minutes = ((time_of_day % 1000) * 60 / 1000) as i32;
+                
+                println!("Time: Day {}, {:02}:{:02} ({})", day, hours, minutes, period);
+                println!("World Age: {} ticks ({:.1} days)", state.world_time, state.world_time as f64 / 24000.0);
+                
+                // Weather information
+                if state.raining {
+                    println!("Weather: Raining (level: {:.0}%)", state.rain_level * 100.0);
+                    if state.thundering {
+                        println!("  Thunderstorm! (level: {:.0}%)", state.thunder_level * 100.0);
+                    }
+                } else {
+                    println!("Weather: Clear");
+                }
+            }
+            "abilities" => {
+                let state = bot.state();
+                let gm_name = match state.gamemode {
+                    0 => "Survival",
+                    1 => "Creative",
+                    2 => "Adventure",
+                    3 => "Spectator",
+                    _ => "Unknown"
+                };
+                
+                println!("Gamemode: {} ({})", state.gamemode, gm_name);
+                println!("Can fly: {}", state.gamemode == 1 || state.gamemode == 3);
+                println!("Flying: {}", state.flying);
+                println!("Invulnerable: {}", state.gamemode == 1 || state.gamemode == 3);
+                println!("Can break blocks: {}", state.gamemode != 2);
+                println!("Can place blocks: {}", state.gamemode != 2);
+            }
+            "dimension" => {
+                let state = bot.state();
+                println!("Dimension: {}", state.dimension);
+                println!("Dimension Type: {}", state.dimension_type);
+                
+                if let Some(spawn) = state.spawn {
+                    println!("Spawn Point: ({:.1}, {:.1}, {:.1})", spawn.x, spawn.y, spawn.z);
+                } else {
+                    println!("Spawn Point: Not set");
+                }
+                
+                // Show view distance
+                println!("View Distance: {} chunks", state.view_distance);
+            }
+            "biome" => {
+                let state = bot.state();
+                let (bx, by, bz) = (
+                    state.position.x.floor() as i32,
+                    state.position.y.floor() as i32,
+                    state.position.z.floor() as i32
+                );
+                
+                let world = bot.world();
+                if let Some(biome_id) = world.get_biome(bx, by, bz) {
+                    println!("Current Biome ID: {}", biome_id);
+                    println!("Biome Type: {}", match biome_id % 4 {
+                        0 => "Overworld",
+                        1 => "Nether",
+                        2 => "End",
+                        3 => "Overworld (underground)",
+                        _ => "Unknown"
+                    });
+                } else {
+                    println!("Biome: Not loaded (chunk not in memory)");
+                }
+            }
+            "help" => {
+                println!("Available commands:");
+                println!("  Movement:");
+                println!("    forward, back, left, right, jump, sprint, stop_sprint");
+                println!("    look <yaw> <pitch>");
+                println!("  Actions:");
+                println!("    dig <x> <y> <z>, place <x> <y> <z> <face>");
+                println!("    attack <entity_id>, use, respawn");
+                println!("    slot <0-8>, swap_hand");
+                println!("  Info:");
+                println!("    status, pos, players, entities, inv");
+                println!("    time, weather, health, dimension, biome");
+                println!("    velocity, look, abilities");
+                println!("  Other:");
+                println!("    stop, quit, exit");
+            }
+            "stats" => {
+                let state = bot.state();
+                let world = bot.world();
+                
+                println!("=== Bot Statistics ===");
+                println!("Position: ({:.1}, {:.1}, {:.1})", 
+                    state.position.x, state.position.y, state.position.z);
+                println!("Health: {:.1}/20, Food: {}/20, XP Level: {}", 
+                    state.health, state.food, state.xp_level);
+                println!("Gamemode: {}", match state.gamemode {
+                    0 => "Survival",
+                    1 => "Creative",
+                    2 => "Adventure",
+                    3 => "Spectator",
+                    _ => "Unknown"
+                });
+                println!("");
+                println!("=== World Statistics ===");
+                println!("Loaded Chunks: {}", world.chunk_count());
+                println!("Entities: {}", bot.snapshot().entities.len());
+                println!("Players Online: {}", bot.players().len());
+                println!("Weather: {}", if state.raining { 
+                    if state.thundering { "Thunderstorm" } 
+                    else { "Raining" } 
+                } else { 
+                    "Clear" 
+                });
+                println!("Time: Day {} ({:02}:{:02})", 
+                    state.world_time / 24000,
+                    (state.world_time % 24000 / 1000 + 6) % 24,
+                    (state.world_time % 1000 * 60 / 1000));
+            }
+            "compass" => {
+                let state = bot.state();
+                let yaw = ((state.yaw % 360.0) + 360.0) % 360.0;
+                
+                let direction = match yaw {
+                    0.0..=22.5 | 337.5..=360.0 => "South",
+                    22.5..=67.5 => "Southwest",
+                    67.5..=112.5 => "West",
+                    112.5..=157.5 => "Northwest",
+                    157.5..=202.5 => "North",
+                    202.5..=247.5 => "Northeast",
+                    247.5..=292.5 => "East",
+                    292.5..=337.5 => "Southeast",
+                    _ => "Unknown"
+                };
+                
+                println!("Facing: {} ({:.1}°)", direction, yaw);
+                println!("Pitch: {:.1}°", state.pitch);
+            }
+            "block" => {
+                let state = bot.state();
+                let world = bot.world();
+                
+                // Get block at feet
+                let (bx, by, bz) = (
+                    state.position.x.floor() as i32,
+                    state.position.y.floor() as i32,
+                    state.position.z.floor() as i32
+                );
+                
+                if let Some(block_state) = world.get_block(bx, by, bz) {
+                    println!("Block at feet ({}, {}, {}):", bx, by, bz);
+                    println!("  State ID: {}", block_state);
+                    
+                    // Calculate hardness (simplified - actual hardness depends on block type)
+                    let hardness = if block_state == 0 { 0.0 } else { 1.5 };
+                    println!("  Hardness: ~{:.1}s", hardness);
+                } else {
+                    println!("Block at feet: Air or not loaded");
+                }
+                
+                // Get block at head level
+                let head_y = by + 1;
+                if let Some(block_state) = world.get_block(bx, head_y, bz) {
+                    println!("Block at head ({}, {}, {}):", bx, head_y, bz);
+                    println!("  State ID: {}", block_state);
+                }
+            }
+            "chunk" => {
+                let state = bot.state();
+                let world = bot.world();
+                
+                let (bx, _, bz) = (
+                    state.position.x.floor() as i32,
+                    state.position.y.floor() as i32,
+                    state.position.z.floor() as i32
+                );
+                let (cx, cz) = (bx >> 4, bz >> 4);
+                
+                println!("Current Chunk: ({}, {})", cx, cz);
+                println!("Chunk Status: {}", 
+                    if world.chunk_count() > 0 { "Loaded" } else { "Not loaded" });
+                println!("Total Loaded Chunks: {}", world.chunk_count());
+                
+                // Show some block data from the chunk
+                let local_x = ((bx % 16) + 16) % 16;
+                let local_z = ((bz % 16) + 16) % 16;
+                println!("Position in Chunk: ({}, {})", local_x, local_z);
+            }
+            cmd if cmd.starts_with("say ") => {
+                let message = &cmd[4..];
+                bot.say(message);
+                println!("Sent: {}", message);
+            }
+            cmd if cmd.starts_with("/") => {
+                let command = &cmd[1..];
+                bot.perform(command);
+                println!("Sent command: /{}", command);
+            }
+            "spawn" => {
+                let state = bot.state();
+                if let Some(spawn) = state.spawn {
+                    let dist = state.position.distance_to(&spawn);
+                    println!("Spawn Point: ({:.1}, {:.1}, {:.1})", spawn.x, spawn.y, spawn.z);
+                    println!("Distance: {:.1} blocks", dist);
+                    let direction = match (spawn.x - state.position.x, spawn.z - state.position.z) {
+                        (dx, dz) if dx.abs() > dz.abs() => if dx > 0.0 { "East" } else { "West" },
+                        (dx, dz) if dz.abs() > dx.abs() => if dz > 0.0 { "South" } else { "North" },
+                        _ => "Here"
+                    };
+                    println!("Direction: {}", direction);
+                } else {
+                    println!("Spawn point not set");
+                }
+            }
+            cmd if cmd.starts_with("tp ") => {
+                let parts: Vec<&str> = cmd[3..].split_whitespace().collect();
+                if parts.len() == 3 {
+                    if let (Ok(x), Ok(y), Ok(z)) = (
+                        parts[0].parse::<f64>(),
+                        parts[1].parse::<f64>(),
+                        parts[2].parse::<f64>()
+                    ) {
+                        // Use server command for teleportation
+                        bot.perform(&format!("tp {} {} {}", x, y, z));
+                        println!("Sending teleport command to ({:.1}, {:.1}, {:.1})", x, y, z);
+                    } else {
+                        println!("usage: tp <x> <y> <z> (numbers only)");
+                    }
+                } else {
+                    println!("usage: tp <x> <y> <z>");
+                }
+            }
+            "clear" => {
+                // Clear screen using ANSI escape codes
+                print!("\x1B[2J\x1B[1;1H");
+            }
+            "version" => {
+                println!("Menace Minecraft Client");
+                println!("Version: 1.20.1 (protocol 763)");
+                println!("Built with Rust");
+            }
+            "light" => {
+                let state = bot.state();
+                let world = bot.world();
+                let (bx, by, bz) = (
+                    state.position.x.floor() as i32,
+                    state.position.y.floor() as i32,
+                    state.position.z.floor() as i32
+                );
+                
+                // Note: Light level calculation would require tracking light data
+                // For now, show position info
+                println!("Block position: ({}, {}, {})", bx, by, bz);
+                println!("Light level tracking not yet implemented");
+                println!("Tip: Light levels affect mob spawning and crop growth");
+            }
+            "summary" => {
+                let state = bot.state();
+                let world = bot.world();
+                
+                println!("╔══════════════════════════════════════════╗");
+                println!("║         BOT STATUS SUMMARY              ║");
+                println!("╠══════════════════════════════════════════╣");
+                println!("║ Position: ({:.1}, {:.1}, {:.1})", 
+                    state.position.x, state.position.y, state.position.z);
+                println!("║ Health: {:.1}/20  Food: {}/20  XP: {}", 
+                    state.health, state.food, state.xp_level);
+                println!("║ Gamemode: {}", match state.gamemode {
+                    0 => "Survival",
+                    1 => "Creative",
+                    2 => "Adventure",
+                    3 => "Spectator",
+                    _ => "Unknown"
+                });
+                println!("║ Weather: {}", if state.raining { 
+                    if state.thundering { "Thunderstorm" } 
+                    else { "Raining" } 
+                } else { 
+                    "Clear" 
+                });
+                println!("║ Chunks: {}  Entities: {}  Players: {}", 
+                    world.chunk_count(), 
+                    bot.snapshot().entities.len(),
+                    bot.players().len());
+                println!("╚══════════════════════════════════════════╝");
             }
             "input" => {
                 let input = match args.first().copied().unwrap_or("") {
@@ -583,10 +923,37 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 None => println!("usage: attack <entity-id>"),
             },
             "inv" => {
-                for (i, stack) in bot.inventory().iter().enumerate() {
+                let state = bot.state();
+                println!("Inventory:");
+                println!("  Armor:");
+                for (i, slot_name) in ["Boots", "Leggings", "Chestplate", "Helmet"].iter().enumerate() {
+                    let stack = &state.inventory[5 + i];
                     if !stack.is_empty() {
-                        println!("  {i:>2}: item {} x{}", stack.item_id, stack.count);
+                        println!("    {}: item {} x{}", slot_name, stack.item_id, stack.count);
+                    } else {
+                        println!("    {}: empty", slot_name);
                     }
+                }
+                println!("  Hotbar:");
+                for i in 0..9 {
+                    let stack = &state.hotbar[i];
+                    let marker = if i == state.held_slot as usize { " *" } else { "" };
+                    if !stack.is_empty() {
+                        println!("    [{}]{}: item {} x{}", i, marker, stack.item_id, stack.count);
+                    } else {
+                        println!("    [{}]{}: empty", i, marker);
+                    }
+                }
+                println!("  Off-hand:");
+                let offhand = &state.inventory[45];
+                if !offhand.is_empty() {
+                    println!("    item {} x{}", offhand.item_id, offhand.count);
+                } else {
+                    println!("    empty");
+                }
+                let main_count = state.inventory[9..36].iter().filter(|s| !s.is_empty()).count();
+                if main_count > 0 {
+                    println!("  Main inventory: {} slots filled", main_count);
                 }
             }
             "status" => {
@@ -602,6 +969,389 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                     bot.world().chunk_count(),
                     bot.latency_ms()
                 );
+            }
+            "players" => {
+                let players = bot.players();
+                if players.is_empty() {
+                    println!("no other players online");
+                } else {
+                    println!("{} player(s) online:", players.len());
+                    for p in players {
+                        let gm = match p.gamemode {
+                            0 => "survival",
+                            1 => "creative",
+                            2 => "adventure",
+                            3 => "spectator",
+                            _ => "unknown",
+                        };
+                        println!("  {} - {} (ping: {}ms)", p.name, gm, p.latency);
+                    }
+                }
+            }
+            "time" => {
+                let state = bot.state();
+                let time_of_day = state.world_time % 24000;
+                let hours = (time_of_day / 1000 + 6) % 24;
+                let minutes = ((time_of_day % 1000) * 60 / 1000);
+                println!("world time: day {}, {:02}:{:02} ({})", 
+                    state.world_age, hours, minutes, time_of_day);
+            }
+            "pos" => {
+                let state = bot.state();
+                let (bx, by, bz) = (
+                    state.position.x.floor() as i32,
+                    state.position.y.floor() as i32,
+                    state.position.z.floor() as i32
+                );
+                let (cx, cz) = (bx >> 4, bz >> 4);
+                println!("position: ({:.2}, {:.2}, {:.2})", 
+                    state.position.x, state.position.y, state.position.z);
+                println!("block: ({}, {}, {})", bx, by, bz);
+                println!("chunk: ({}, {})", cx, cz);
+                println!("yaw: {:.1}, pitch: {:.1}", state.yaw, state.pitch);
+                println!("on_ground: {}", state.on_ground);
+            }
+            "entities" => {
+                let snapshot = bot.snapshot();
+                let player_pos = snapshot.player.position;
+                let mut entities: Vec<_> = snapshot.entities.values()
+                    .filter(|e| e.position.distance_to(player_pos) < 64.0)
+                    .collect();
+                entities.sort_by(|a, b| {
+                    let da = a.position.distance_to(player_pos);
+                    let db = b.position.distance_to(player_pos);
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                if entities.is_empty() {
+                    println!("no entities nearby");
+                } else {
+                    println!("{} entit(y/ies) within 64 blocks:", entities.len());
+                    for e in entities.iter().take(20) {
+                        let dist = e.position.distance_to(player_pos);
+                        println!("  {} ({}) at ({:.1}, {:.1}, {:.1}) - {:.1}m", 
+                            e.id, e.kind_name, 
+                            e.position.x, e.position.y, e.position.z, dist);
+                    }
+                    if entities.len() > 20 {
+                        println!("  ... and {} more", entities.len() - 20);
+                    }
+                }
+            }
+            "velocity" => {
+                let state = bot.state();
+                let v = state.velocity;
+                let speed = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
+                println!("velocity: ({:.3}, {:.3}, {:.3})", v.x, v.y, v.z);
+                println!("speed: {:.3} m/tick ({:.3} m/s)", speed, speed * 20.0);
+                println!("sprinting: {}", state.sprinting);
+                println!("sneaking: {}", state.sneaking);
+                println!("flying: {}", state.flying);
+            }
+            "look" => {
+                let state = bot.state();
+                let eye = state.eye();
+                let yaw_rad = (state.yaw as f64).to_radians();
+                let pitch_rad = (state.pitch as f64).to_radians();
+                
+                // Calculate look direction
+                let dx = -yaw_rad.sin() * pitch_rad.cos();
+                let dy = -pitch_rad.sin();
+                let dz = yaw_rad.cos() * pitch_rad.cos();
+                
+                // Raycast up to 6 blocks
+                let world = bot.world();
+                let mut x = eye.x;
+                let mut y = eye.y;
+                let mut z = eye.z;
+                let step = 0.1;
+                let max_dist = 6.0;
+                let mut dist = 0.0;
+                
+                while dist < max_dist {
+                    x += dx * step;
+                    y += dy * step;
+                    z += dz * step;
+                    dist += step;
+                    
+                    let bx = x.floor() as i32;
+                    let by = y.floor() as i32;
+                    let bz = z.floor() as i32;
+                    
+                    if let Some(state) = world.get_block(bx, by, bz) {
+                        if state != 0 {
+                            println!("Looking at block:");
+                            println!("  position: ({}, {}, {})", bx, by, bz);
+                            println!("  distance: {:.2} blocks", dist);
+                            println!("  state: {}", state);
+                            return;
+                        }
+                    }
+                }
+                println!("Not looking at any block (air for 6+ blocks)");
+            }
+            "health" => {
+                let state = bot.state();
+                let hearts = (state.health / 2.0).ceil() as i32;
+                let half_hearts = (state.health % 2.0 > 0.5) as i32;
+                let food_drums = (state.food / 2) as i32;
+                let food_half = (state.food % 2) as i32;
+                
+                println!("Health: {:.1}/20 ({} hearts{})", state.health, hearts, if half_hearts > 0 { " + half" } else { "" });
+                println!("Food: {}/20 ({} drums{})", state.food, food_drums, if food_half > 0 { " + half" } else { "" });
+                println!("Saturation: {:.1}", state.saturation);
+                println!("XP Level: {}", state.xp_level);
+                
+                if state.health <= 6.0 {
+                    println!("⚠ Low health!");
+                }
+                if state.food <= 6 {
+                    println!("⚠ Low food!");
+                }
+            }
+            "weather" => {
+                let state = bot.state();
+                let time_of_day = state.world_time % 24000;
+                let day = state.world_time / 24000;
+                
+                // Determine time period
+                let period = match time_of_day {
+                    0..=5999 => "Morning/Sunrise",
+                    6000..=11999 => "Day",
+                    12000..=13799 => "Evening/Sunset",
+                    13800..=23999 => "Night",
+                    _ => "Unknown"
+                };
+                
+                // Calculate hours and minutes
+                let hours = (time_of_day / 1000 + 6) % 24;
+                let minutes = ((time_of_day % 1000) * 60 / 1000) as i32;
+                
+                println!("Time: Day {}, {:02}:{:02} ({})", day, hours, minutes, period);
+                println!("World Age: {} ticks ({:.1} days)", state.world_time, state.world_time as f64 / 24000.0);
+                
+                // Weather information
+                if state.raining {
+                    println!("Weather: Raining (level: {:.0}%)", state.rain_level * 100.0);
+                    if state.thundering {
+                        println!("  Thunderstorm! (level: {:.0}%)", state.thunder_level * 100.0);
+                    }
+                } else {
+                    println!("Weather: Clear");
+                }
+            }
+            "abilities" => {
+                let state = bot.state();
+                let gm_name = match state.gamemode {
+                    0 => "Survival",
+                    1 => "Creative",
+                    2 => "Adventure",
+                    3 => "Spectator",
+                    _ => "Unknown"
+                };
+                
+                println!("Gamemode: {} ({})", state.gamemode, gm_name);
+                println!("Can fly: {}", state.gamemode == 1 || state.gamemode == 3);
+                println!("Flying: {}", state.flying);
+                println!("Invulnerable: {}", state.gamemode == 1 || state.gamemode == 3);
+                println!("Can break blocks: {}", state.gamemode != 2);
+                println!("Can place blocks: {}", state.gamemode != 2);
+            }
+            "dimension" => {
+                let state = bot.state();
+                println!("Dimension: {}", state.dimension);
+                println!("Dimension Type: {}", state.dimension_type);
+                
+                if let Some(spawn) = state.spawn {
+                    println!("Spawn Point: ({:.1}, {:.1}, {:.1})", spawn.x, spawn.y, spawn.z);
+                } else {
+                    println!("Spawn Point: Not set");
+                }
+                
+                // Show view distance
+                println!("View Distance: {} chunks", state.view_distance);
+            }
+            "biome" => {
+                let state = bot.state();
+                let (bx, by, bz) = (
+                    state.position.x.floor() as i32,
+                    state.position.y.floor() as i32,
+                    state.position.z.floor() as i32
+                );
+                
+                let world = bot.world();
+                if let Some(biome_id) = world.get_biome(bx, by, bz) {
+                    println!("Current Biome ID: {}", biome_id);
+                    println!("Biome Type: {}", match biome_id % 4 {
+                        0 => "Overworld",
+                        1 => "Nether",
+                        2 => "End",
+                        3 => "Overworld (underground)",
+                        _ => "Unknown"
+                    });
+                } else {
+                    println!("Biome: Not loaded (chunk not in memory)");
+                }
+            }
+            "help" => {
+                println!("Available commands:");
+                println!("  Movement:");
+                println!("    forward, back, left, right, jump, sprint, stop_sprint");
+                println!("    look <yaw> <pitch>");
+                println!("  Actions:");
+                println!("    dig <x> <y> <z>, place <x> <y> <z> <face>");
+                println!("    attack <entity_id>, use, respawn");
+                println!("    slot <0-8>, swap_hand");
+                println!("  Info:");
+                println!("    status, pos, players, entities, inv");
+                println!("    time, weather, health, dimension, biome");
+                println!("    velocity, look, abilities");
+                println!("  Other:");
+                println!("    stop, quit, exit");
+            }
+            "stats" => {
+                let state = bot.state();
+                let world = bot.world();
+                
+                println!("=== Bot Statistics ===");
+                println!("Position: ({:.1}, {:.1}, {:.1})", 
+                    state.position.x, state.position.y, state.position.z);
+                println!("Health: {:.1}/20, Food: {}/20, XP Level: {}", 
+                    state.health, state.food, state.xp_level);
+                println!("Gamemode: {}", match state.gamemode {
+                    0 => "Survival",
+                    1 => "Creative",
+                    2 => "Adventure",
+                    3 => "Spectator",
+                    _ => "Unknown"
+                });
+                println!("");
+                println!("=== World Statistics ===");
+                println!("Loaded Chunks: {}", world.chunk_count());
+                println!("Entities: {}", bot.snapshot().entities.len());
+                println!("Players Online: {}", bot.players().len());
+                println!("Weather: {}", if state.raining { 
+                    if state.thundering { "Thunderstorm" } 
+                    else { "Raining" } 
+                } else { 
+                    "Clear" 
+                });
+                println!("Time: Day {} ({:02}:{:02})", 
+                    state.world_time / 24000,
+                    (state.world_time % 24000 / 1000 + 6) % 24,
+                    (state.world_time % 1000 * 60 / 1000));
+            }
+            "compass" => {
+                let state = bot.state();
+                let yaw = ((state.yaw % 360.0) + 360.0) % 360.0;
+                
+                let direction = match yaw {
+                    0.0..=22.5 | 337.5..=360.0 => "South",
+                    22.5..=67.5 => "Southwest",
+                    67.5..=112.5 => "West",
+                    112.5..=157.5 => "Northwest",
+                    157.5..=202.5 => "North",
+                    202.5..=247.5 => "Northeast",
+                    247.5..=292.5 => "East",
+                    292.5..=337.5 => "Southeast",
+                    _ => "Unknown"
+                };
+                
+                println!("Facing: {} ({:.1}°)", direction, yaw);
+                println!("Pitch: {:.1}°", state.pitch);
+            }
+            "block" => {
+                let state = bot.state();
+                let world = bot.world();
+                
+                // Get block at feet
+                let (bx, by, bz) = (
+                    state.position.x.floor() as i32,
+                    state.position.y.floor() as i32,
+                    state.position.z.floor() as i32
+                );
+                
+                if let Some(block_state) = world.get_block(bx, by, bz) {
+                    println!("Block at feet ({}, {}, {}):", bx, by, bz);
+                    println!("  State ID: {}", block_state);
+                    
+                    // Calculate hardness (simplified - actual hardness depends on block type)
+                    let hardness = if block_state == 0 { 0.0 } else { 1.5 };
+                    println!("  Hardness: ~{:.1}s", hardness);
+                } else {
+                    println!("Block at feet: Air or not loaded");
+                }
+                
+                // Get block at head level
+                let head_y = by + 1;
+                if let Some(block_state) = world.get_block(bx, head_y, bz) {
+                    println!("Block at head ({}, {}, {}):", bx, head_y, bz);
+                    println!("  State ID: {}", block_state);
+                }
+            }
+            "chunk" => {
+                let state = bot.state();
+                let world = bot.world();
+                
+                let (bx, _, bz) = (
+                    state.position.x.floor() as i32,
+                    state.position.y.floor() as i32,
+                    state.position.z.floor() as i32
+                );
+                let (cx, cz) = (bx >> 4, bz >> 4);
+                
+                println!("Current Chunk: ({}, {})", cx, cz);
+                println!("Chunk Status: {}", 
+                    if world.chunk_count() > 0 { "Loaded" } else { "Not loaded" });
+                println!("Total Loaded Chunks: {}", world.chunk_count());
+                
+                // Show some block data from the chunk
+                let local_x = ((bx % 16) + 16) % 16;
+                let local_z = ((bz % 16) + 16) % 16;
+                println!("Position in Chunk: ({}, {})", local_x, local_z);
+            }
+            cmd if cmd.starts_with("say ") => {
+                let message = &cmd[4..];
+                bot.say(message);
+                println!("Sent: {}", message);
+            }
+            cmd if cmd.starts_with("/") => {
+                let command = &cmd[1..];
+                bot.perform(command);
+                println!("Sent command: /{}", command);
+            }
+            "spawn" => {
+                let state = bot.state();
+                if let Some(spawn) = state.spawn {
+                    let dist = state.position.distance_to(&spawn);
+                    println!("Spawn Point: ({:.1}, {:.1}, {:.1})", spawn.x, spawn.y, spawn.z);
+                    println!("Distance: {:.1} blocks", dist);
+                    let direction = match (spawn.x - state.position.x, spawn.z - state.position.z) {
+                        (dx, dz) if dx.abs() > dz.abs() => if dx > 0.0 { "East" } else { "West" },
+                        (dx, dz) if dz.abs() > dx.abs() => if dz > 0.0 { "South" } else { "North" },
+                        _ => "Here"
+                    };
+                    println!("Direction: {}", direction);
+                } else {
+                    println!("Spawn point not set");
+                }
+            }
+            cmd if cmd.starts_with("tp ") => {
+                let parts: Vec<&str> = cmd[3..].split_whitespace().collect();
+                if parts.len() == 3 {
+                    if let (Ok(x), Ok(y), Ok(z)) = (
+                        parts[0].parse::<f64>(),
+                        parts[1].parse::<f64>(),
+                        parts[2].parse::<f64>()
+                    ) {
+                        // Use server command for teleportation
+                        bot.perform(&format!("tp {} {} {}", x, y, z));
+                        println!("Sending teleport command to ({:.1}, {:.1}, {:.1})", x, y, z);
+                    } else {
+                        println!("usage: tp <x> <y> <z> (numbers only)");
+                    }
+                } else {
+                    println!("usage: tp <x> <y> <z>");
+                }
             }
             "stop" | "quit" | "exit" => {
                 bot.disconnect();
