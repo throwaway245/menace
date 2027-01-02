@@ -28,15 +28,33 @@ use menace_protocol::packets::{play_packet, Packet, StatusResponse};
 use menace_protocol::serverbound as sb;
 use menace_protocol::ProtocolVersion;
 
-/// `Resource Pack` answers.  `ACCEPTED` (2) goes out immediately, and
-/// `SUCCESSFULLY_LOADED` (3) follows a few seconds later — vanilla servers
-/// trust the response without checking the download.  An instant *decline*
-/// turned out to kick players from some custom cores (Knight's skyblock
-/// backend threw an internal error before its pack listener was ready), and
-/// declining real packs is useless to a bot anyway: menus render from
-/// in-world data, not from the pack.
+/// `Resource Pack` answers.  The default is to *ignore* the push entirely
+/// (send nothing): live testing against Knight Network's custom cores showed
+/// that **any** status response — decline, accept, or loaded, alone or
+/// combined — makes those backends drop the connection with an internal
+/// error within a second, while ignoring the push joins survival and
+/// skyblock cleanly.  Servers that stall waiting for an answer can be
+/// handled by setting `MENACE_PACK_MODE=accept` (accept now, loaded after
+/// `MENACE_PACK_DELAY_MS`).  Declining real packs is useless to a bot
+/// anyway: menus render from in-world data, not from the pack.
 const RESOURCE_PACK_ACCEPTED: i32 = 2;
 const RESOURCE_PACK_LOADED: i32 = 3;
+const RESOURCE_PACK_DECLINED: i32 = 0;
+
+/// How to answer a server resource-pack push.  Env-tunable for live-server
+/// experiments (`MENACE_PACK_MODE=accept|decline|ignore|loaded|acceptloaded`,
+/// delay via `MENACE_PACK_DELAY_MS`); the default is the historical
+/// accept-now / loaded-after-3s behaviour.
+fn pack_mode() -> String {
+    std::env::var("MENACE_PACK_MODE").unwrap_or_else(|_| "ignore".into())
+}
+fn pack_delay() -> std::time::Duration {
+    let ms: u64 = std::env::var("MENACE_PACK_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3000);
+    std::time::Duration::from_millis(ms)
+}
 use menace_world::{Registries, World};
 
 use crate::events::{BlockChange, ClickMode, Command, Event, Face, Hand, Task};
@@ -534,7 +552,41 @@ impl Bot {
     }
 
     pub fn place_block(&self, x: i32, y: i32, z: i32, face: Face) {
-        self.send(Command::PlaceBlock { x, y, z, face });
+        self.place_block_with_cursor(x, y, z, face, (0.5, 0.5, 0.5));
+    }
+
+    /// Place/use on a block face at an exact hit position inside the block
+    /// (0..1 per axis).  The cursor matters: slabs, stairs and the like
+    /// orient/connect by where on the face they were clicked.
+    pub fn place_block_with_cursor(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: Face,
+        cursor: (f32, f32, f32),
+    ) {
+        self.place_block_with_cursor_hand(x, y, z, face, cursor, false);
+    }
+
+    /// Like [`Bot::place_block_with_cursor`] but with an explicit hand
+    /// (off-hand placement when the main hand is empty, like vanilla).
+    pub fn place_block_with_cursor_hand(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: Face,
+        cursor: (f32, f32, f32),
+        offhand: bool,
+    ) {
+        let hand = if offhand { Hand::Off } else { Hand::Main };
+        self.send(Command::PlaceBlock { x, y, z, face, cursor, hand });
+    }
+
+    /// Drop the held item (Q): one item, or the whole stack with `all`.
+    pub fn drop_held_item(&self, all: bool) {
+        self.send(Command::DropItem { all });
     }
 
     pub fn attack(&self, entity_id: i32) {
@@ -543,6 +595,10 @@ impl Bot {
 
     pub fn swing(&self) {
         self.send(Command::Swing(Hand::Main));
+    }
+
+    pub fn swing_hand(&self, hand: Hand) {
+        self.send(Command::Swing(hand));
     }
 
     /// "Use" the held item (right-click in the air) — opens server GUIs like
@@ -670,6 +726,11 @@ struct LoopState {
     flying: bool,
     sequence: i32,
     last_move_sent: Option<(Vec3, f32, f32, bool)>,
+    /// last Player Input bitfield sent (None = nothing sent yet)
+    last_input_flags: Option<i32>,
+    /// ticks since a rotation-bearing packet (POSROT/ROT) was sent;
+    /// drives the periodic POSROT refresh (see tick_once)
+    ticks_since_posrot: u32,
     ticks_since_send: u32,
     /// an in-progress block break: (position, started, duration)
     digging: Option<((i32, i32, i32), Instant, Duration)>,
@@ -706,6 +767,8 @@ fn run_loop(
         flying: shared.state.read().unwrap().flying,
         sequence: 0,
         last_move_sent: None,
+        last_input_flags: None,
+        ticks_since_posrot: 0,
         ticks_since_send: 0,
         digging: None,
         task: None,
@@ -928,30 +991,158 @@ fn tick_once(
         input = drive_task(shared, conn, st);
     } else if let Some((tx, tz, tolerance)) = st.goto {
         trace(13);
-        let pos = shared.state.read().unwrap().position;
+        let (pos, on_ground) = {
+            let state = shared.state.read().unwrap();
+            (state.position, state.on_ground)
+        };
         let target = Vec3::new(tx, pos.y, tz);
         if pos.horizontal_distance_to(target) <= tolerance {
             st.goto = None;
+            st.path.clear();
             input = Input::default();
         } else {
-            input.yaw = Some(physics::yaw_to(pos, target));
-            input.forward = 1.0;
-            // hop over obstacles
-            let look = physics::look_vector(input.yaw.unwrap(), 0.0);
-            let ahead = Vec3::new(pos.x + look.0 * 0.7, pos.y, pos.z + look.2 * 0.7);
-            let (bx, by, bz) = ahead.block();
-            input.jump = shared.world.read().unwrap().is_solid(bx, by, bz);
+            // Follow an A* route (same machinery as drive_task) instead
+            // of beelining: direct steering wedges forever on any
+            // obstacle it cannot hop (fences, two-block rises), which
+            // made long gotos useless.  The planner searches a box
+            // around us, so for far goals we plan to a frontier cell
+            // ~70 blocks out towards the target and replan as we go.
+            st.repath_in = st.repath_in.saturating_sub(1);
+            if st.path.is_empty() && st.repath_in == 0 {
+                let feet = pos.block();
+                let goal = move |c: Cell| {
+                    let within = ((c.0 as f64 + 0.5) - tx).abs() <= tolerance
+                        && ((c.2 as f64 + 0.5) - tz).abs() <= tolerance;
+                    let dx = (c.0 - feet.0) as f64;
+                    let dz = (c.2 - feet.2) as f64;
+                    within || (dx * dx + dz * dz) >= 70.0 * 70.0
+                };
+                let found = {
+                    let world = shared.world.read().unwrap();
+                    path::find_path(&world, feet, (tx, pos.y, tz), goal, 20000)
+                };
+                match found {
+                    Some(cells) => {
+                        st.path = cells.into();
+                        st.repath_in = 20;
+                    }
+                    None => {
+                        // No route in range right now (unloaded chunks,
+                        // dead end): back off and direct-seek meanwhile.
+                        st.repath_in = 20;
+                    }
+                }
+            }
+            // stuck detection (shared fields with drive_task): no real
+            // progress for a while -> fresh route, then give up.
+            // horizontal only: hopping in place against a wall bobs y
+        // enough to reset a 3D distance check forever
+        if pos.horizontal_distance_to(st.stuck_anchor) > 0.3 {
+                st.stuck_anchor = pos;
+                st.stuck_ticks = 0;
+            } else {
+                st.stuck_ticks += 1;
+                if st.stuck_ticks == 20 {
+                    st.path.clear();
+                }
+                if st.stuck_ticks >= STUCK_TICKS {
+                    st.goto = None;
+                    st.path.clear();
+                }
+            }
+            // drop waypoints we are already standing on
+            while let Some(&(nx, _, nz)) = st.path.front() {
+                let here = Vec3::new(nx as f64 + 0.5, pos.y, nz as f64 + 0.5);
+                if pos.horizontal_distance_to(here) < 0.4 {
+                    st.path.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let feet = pos.block();
+            if let Some(&(nx, ny, nz)) = st.path.front() {
+                let next = Vec3::new(nx as f64 + 0.5, pos.y, nz as f64 + 0.5);
+                input.yaw = Some(physics::yaw_to(pos, next));
+                input.forward = 1.0;
+                // climbing a block: jump as soon as we are on the ground
+                input.jump = ny > feet.1 && on_ground;
+            } else {
+                // no route available: direct seek with obstacle hop
+                input.yaw = Some(physics::yaw_to(pos, target));
+                input.forward = 1.0;
+                let look = physics::look_vector(input.yaw.unwrap(), 0.0);
+                let ahead = Vec3::new(pos.x + look.0 * 0.7, pos.y, pos.z + look.2 * 0.7);
+                let (bx, by, bz) = ahead.block();
+                input.jump = shared.world.read().unwrap().is_solid(bx, by, bz);
+            }
         }
     }
     input.sprint = st.sprint;
     input.sneak = st.sneak;
+
+    // Optional yaw rate limit (off by default; MENACE_YAW_RATE=<deg>
+    // per tick): snap-turns while moving are handled by sending
+    // POS-only packets (see packet selection below), so no smoothing
+    // is needed for Grim; kept for diagnosis.
+    if let Some(target_yaw) = input.yaw {
+        let rate: f32 = std::env::var("MENACE_YAW_RATE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0);
+        if rate > 0.0 {
+            let cur = shared.state.read().unwrap().yaw;
+            let mut d = (target_yaw - cur).rem_euclid(360.0);
+            if d > 180.0 {
+                d -= 360.0;
+            }
+            input.yaw = Some(cur + d.clamp(-rate, rate));
+        }
+    }
+
+    // Player Input bitfield, sent whenever the key state changes (and
+    // once at join): anticheats on modern backends simulate our movement
+    // from these bits, so never sending it made every walk step look
+    // inputless and earned endless setbacks.  Bit order: forward,
+    // backward, left, right, jump, sneak, sprint.
+    {
+        let mut flags = 0i32;
+        if input.forward > 0.01 {
+            flags |= 1 << 0;
+        }
+        if input.forward < -0.01 {
+            flags |= 1 << 1;
+        }
+        if input.strafe < -0.01 {
+            flags |= 1 << 2;
+        }
+        if input.strafe > 0.01 {
+            flags |= 1 << 3;
+        }
+        if input.jump {
+            flags |= 1 << 4;
+        }
+        if input.sneak {
+            flags |= 1 << 5;
+        }
+        if input.sprint {
+            flags |= 1 << 6;
+        }
+        if st.last_input_flags != Some(flags)
+            && !shared.awaiting_sync.load(Ordering::SeqCst)
+            && std::env::var_os("MENACE_PLAYER_INPUT").is_some()
+        {
+            st.last_input_flags = Some(flags);
+            let (pid, payload) = sb::player_input(flags);
+            let _ = conn.write_packet(pid, &payload);
+        }
+    }
 
     // While waiting for the server's first position sync after a join, run
     // physics but keep the send-baseline pinned to the current state and send
     // nothing: we do not know where the server thinks we are yet.
     let awaiting = shared.awaiting_sync.load(Ordering::SeqCst);
 
-    let moved = {
+    {
         trace(14);
         let world = shared.world.read().unwrap();
         trace(15);
@@ -960,8 +1151,7 @@ fn tick_once(
         if st.flying != state.flying {
             state.flying = st.flying;
         }
-        let moved = physics::tick(&world, &mut state, &input);
-        moved
+        physics::tick(&world, &mut state, &input);
     };
 
     trace(17);
@@ -970,16 +1160,50 @@ fn tick_once(
     st.ticks_since_send += 1;
 
     if awaiting {
-        st.last_move_sent = Some((state.position, state.yaw, state.pitch, state.on_ground));
+        // MENACE_TICK_BASELINE: forget the last sent position so the first
+        // post-teleport tick emits a fresh position packet at the adopted
+        // spot (vanilla behaviour) instead of assuming the server already
+        // knows it (which happens when the handler's instant announce is
+        // disabled).
+        if std::env::var_os("MENACE_TICK_BASELINE").is_some() {
+            st.last_move_sent = None;
+        } else {
+            st.last_move_sent = Some((state.position, state.yaw, state.pitch, state.on_ground));
+        }
         st.ticks_since_send = 0;
         send_tick(shared, st, ev_tx);
         return;
     }
 
-    let rotation_changed = match st.last_move_sent {
-        Some((_, yaw, pitch, _)) => (yaw - state.yaw).abs() > 1e-3 || (pitch - state.pitch).abs() > 1e-3,
+    // Live-server diagnosis knobs (defaults = vanilla behaviour):
+    // MENACE_MOVE_DIVISOR=N sends a movement packet only every Nth tick
+    // (delta accumulates in between); MENACE_FORCE_ON_GROUND=1 always
+    // claims on-ground.  Used to A/B anticheat setback triggers without
+    // rebuilding.
+    let divisor: u32 = std::env::var("MENACE_MOVE_DIVISOR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    if divisor > 1 && st.ticks_since_send < divisor {
+        send_tick(shared, st, ev_tx);
+        return;
+    }
+    let force_ground = std::env::var_os("MENACE_FORCE_ON_GROUND").is_some();
+
+    // Wrap-aware yaw comparison: 359.999 -> 0.001 is a tiny turn, not a spin.
+    let yaw_diff = match st.last_move_sent {
+        Some((_, yaw, _, _)) => {
+            let d = (yaw - state.yaw).rem_euclid(360.0);
+            (d.min(360.0 - d)) > 1e-3
+        }
         None => true,
     };
+    let rotation_changed = yaw_diff
+        || match st.last_move_sent {
+            Some((_, _, pitch, _)) => (pitch - state.pitch).abs() > 1e-3,
+            None => true,
+        };
     let position_changed = match st.last_move_sent {
         Some((p, _, _, _)) => p.distance_to(state.position) > 1e-4,
         None => true,
@@ -989,30 +1213,68 @@ fn tick_once(
         None => true,
     };
 
-    // Vanilla clients send player-position packets only when something
-    // actually changed — an idle client stays silent.  Spamming unchanged
-    // position+rotation every second is a classic bot signature and some
-    // server cores kick for it.
-    if moved || rotation_changed || position_changed || ground_changed {
-        let packet = if position_changed {
-            sb::set_player_position_rotation(
-                state.position.x,
-                state.position.y,
-                state.position.z,
-                state.yaw,
-                state.pitch,
-                state.on_ground,
-            )
-        } else if rotation_changed {
-            sb::set_player_rotation(state.yaw, state.pitch, state.on_ground)
-        } else {
-            sb::set_player_position(state.position.x, state.position.y, state.position.z, state.on_ground)
-        };
-        trace(19);
-        let _ = conn.write_packet(packet.0, &packet.1);
-        trace(20);
-        st.last_move_sent = Some((state.position, state.yaw, state.pitch, state.on_ground));
-        st.ticks_since_send = 0;
+    // Vanilla's `LocalPlayer#sendPosition` sends a movement packet *every
+    // tick*, picking the smallest variant that covers what changed and
+    // falling back to a bare on-ground status when nothing did.  Going
+    // silent for long stretches is itself a tell (and some cores treat a
+    // long silence followed by a jump as a moved-too-far), so mirror
+    // vanilla: one packet per tick, smallest sufficient variant.
+    let on_ground = state.on_ground || force_ground;
+    // Vanilla's sendPosition picks the smallest variant covering what
+    // changed (position-only when yaw is static).  This is the default:
+    // sending position+rotation on every moving tick made Grim (Knight
+    // backend) freeze its movement prediction after the first teleport
+    // and pin every later step (verified live, A/B).  The old always-
+    // POSROT behaviour remains available via MENACE_NO_VANILLA_VARIANT=1
+    // for diagnosis.
+    let vanilla_variant = std::env::var_os("MENACE_NO_VANILLA_VARIANT").is_none();
+    // Periodic same-yaw POSROT refresh (off by default;
+    // MENACE_POSROT_REFRESH=N ticks): kept as an experiment — it made
+    // no difference live (Grim does not refresh its known-good from
+    // same-yaw POSROT either), so the default is POS-only while moving.
+    let posrot_refresh: u32 = std::env::var("MENACE_POSROT_REFRESH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let refresh_due = posrot_refresh > 0 && st.ticks_since_posrot >= posrot_refresh;
+    let mut sent_posrot = false;
+    // While moving we always send POS-only (vanilla-variant path):
+    // a POSROT whose yaw changed since the last packet is the one
+    // packet type Grim movement-checks against its (stale) predicted
+    // position, and snap-turns while walking earned spawn pins
+    // (verified live: turnprobe).  Yaw changes en route are carried
+    // silently and transmitted by ROT once we stop; Grim never
+    // checks POS-only claims, so turning walks stay accepted.
+    let packet = if position_changed && (!vanilla_variant || refresh_due) {
+        sent_posrot = true;
+        sb::set_player_position_rotation(
+            state.position.x,
+            state.position.y,
+            state.position.z,
+            state.yaw,
+            state.pitch,
+            on_ground,
+        )
+    } else if position_changed {
+        sb::set_player_position(state.position.x, state.position.y, state.position.z, on_ground)
+    } else if rotation_changed {
+        sent_posrot = true;
+        sb::set_player_rotation(state.yaw, state.pitch, on_ground)
+    } else if ground_changed {
+        sb::set_player_on_ground(on_ground)
+    } else {
+        sb::set_player_on_ground(on_ground)
+    };
+    let _ = (ground_changed,);
+    trace(19);
+    let _ = conn.write_packet(packet.0, &packet.1);
+    trace(20);
+    st.last_move_sent = Some((state.position, state.yaw, state.pitch, state.on_ground));
+    st.ticks_since_send = 0;
+    if sent_posrot {
+        st.ticks_since_posrot = 0;
+    } else {
+        st.ticks_since_posrot = st.ticks_since_posrot.saturating_add(1);
     }
 
     send_tick(shared, st, ev_tx);
@@ -1135,23 +1397,35 @@ fn handle_command(
                 shared.state.write().unwrap().digging = Some((x, y, z, 0.0));
             }
         }
-        Command::PlaceBlock { x, y, z, face } => {
+        Command::PlaceBlock { x, y, z, face, cursor, hand } => {
             st.sequence += 1;
             let (id, payload) = sb::use_item_on(
-                0,
+                hand as i32,
                 x,
                 y,
                 z,
                 face as i32,
-                (0.5, 0.5, 0.5),
+                cursor,
                 false,
                 st.sequence,
             );
             let _ = conn.write_packet(id, &payload);
+            let (id, payload) = sb::swing_arm(hand as i32);
+            let _ = conn.write_packet(id, &payload);
+        }
+        Command::DropItem { all } => {
+            // Player Action 3 = drop whole stack, 4 = drop one item.
+            st.sequence += 1;
+            let (id, payload) = sb::player_action(if all { 3 } else { 4 }, 0, 0, 0, 0, st.sequence);
+            let _ = conn.write_packet(id, &payload);
         }
         Command::UseItem(hand) => {
+            let hand_id = if hand == Hand::Main { 0 } else { 1 };
             st.sequence += 1;
-            let (id, payload) = sb::use_item(if hand == Hand::Main { 0 } else { 1 }, st.sequence);
+            let (id, payload) = sb::use_item(hand_id, st.sequence);
+            let _ = conn.write_packet(id, &payload);
+            // right-clicking in the air swings the arm like vanilla does
+            let (id, payload) = sb::swing_arm(hand_id);
             let _ = conn.write_packet(id, &payload);
         }
         Command::Attack { entity_id } => {
@@ -1248,21 +1522,70 @@ fn handle_command(
             // ViaVersion (Knight's backends run 1.21.11 behind our 1.20.1)
             // fails to translate a click without one and kicks the client with
             // a DecoderException — so send our item view of the slot.
-            let (state_id, changed) = {
+            //
+            // Window 0 (the player inventory screen) works the same way, with
+            // `inventory_state_id` as its revision counter and the tracked
+            // cursor stack as the carried item.
+            let (state_id, changed, carried) = {
                 let state = shared.state.read().unwrap();
-                let c = state
-                    .container
-                    .as_ref()
-                    .filter(|c| c.window_id == window_id);
-                let state_id = c.map(|c| c.state_id).unwrap_or(0);
-                let mut changed = Vec::new();
-                if let Some(c) = c {
-                    if slot >= 0 && (slot as usize) < c.slots.len() {
-                        let st = &c.slots[slot as usize];
-                        changed.push((slot, st.item_id, st.count));
+                let (state_id, slot_stack): (i32, Option<ItemStack>) = if window_id == 0 {
+                    (
+                        state.inventory_state_id,
+                        usize::try_from(slot)
+                            .ok()
+                            .and_then(|i| state.inventory.get(i).copied()),
+                    )
+                } else {
+                    match state.container.as_ref().filter(|c| c.window_id == window_id) {
+                        Some(c) => (
+                            c.state_id,
+                            usize::try_from(slot)
+                                .ok()
+                                .and_then(|i| c.slots.get(i).copied()),
+                        ),
+                        None => (0, None),
                     }
+                };
+                let cursor = state.cursor_stack;
+                let mut changed: Vec<(i16, i32, i8)> = Vec::new();
+                let mut carried: Option<(i32, i8)> = None;
+                if let Some(slot_stack) = slot_stack {
+                    match mode {
+                        // Predict the plain left/right pickup so the server
+                        // (which stays authoritative and resends slots)
+                        // sees the same outcome a vanilla client predicts.
+                        ClickMode::Pickup if button == 0 => {
+                            if cursor.is_empty() {
+                                changed.push((slot, 0, 0));
+                                if !slot_stack.is_empty() {
+                                    carried = Some((slot_stack.item_id, slot_stack.count));
+                                }
+                            } else if slot_stack.is_empty() {
+                                changed.push((slot, cursor.item_id, cursor.count));
+                            } else if cursor.item_id == slot_stack.item_id {
+                                let combined = cursor.count as i32 + slot_stack.count as i32;
+                                let placed = combined.min(64) as i8;
+                                changed.push((slot, slot_stack.item_id, placed));
+                                if combined > 64 {
+                                    carried = Some((cursor.item_id, (combined - 64) as i8));
+                                }
+                            } else {
+                                // swap cursor and slot contents
+                                changed.push((slot, cursor.item_id, cursor.count));
+                                carried = Some((slot_stack.item_id, slot_stack.count));
+                            }
+                        }
+                        _ => {
+                            changed.push((slot, slot_stack.item_id, slot_stack.count));
+                            if !cursor.is_empty() {
+                                carried = Some((cursor.item_id, cursor.count));
+                            }
+                        }
+                    }
+                } else if !cursor.is_empty() {
+                    carried = Some((cursor.item_id, cursor.count));
                 }
-                (state_id, changed)
+                (state_id, changed, carried)
             };
             let (id, payload) = sb::click_container(
                 window_id as i32,
@@ -1271,7 +1594,7 @@ fn handle_command(
                 button,
                 mode.id(),
                 &changed,
-                None,
+                carried,
             );
             let _ = conn.write_packet(id, &payload);
         }
@@ -1444,7 +1767,7 @@ fn drive_task(shared: &Arc<BotShared>, conn: &mut Connection, st: &mut LoopState
     }
 
     // stuck detection: no real progress for a while means give up
-    if pos.distance_to(st.stuck_anchor) > 0.3 {
+    if pos.horizontal_distance_to(st.stuck_anchor) > 0.3 {
         st.stuck_anchor = pos;
         st.stuck_ticks = 0;
     } else {
@@ -1611,6 +1934,15 @@ fn handle_packet(
             teleport_id,
             ..
         } => {
+            if std::env::var_os("MENACE_TRACE").is_some() {
+                let (cur, has) = {
+                    let st = shared.state.read().unwrap();
+                    (st.position, st.has_position)
+                };
+                eprintln!(
+                    "[syncpos] flags=0x{flags:02X} -> ({x:.3}, {y:.3}, {z:.3}) yaw={yaw:.2} pitch={pitch:.2} tid={teleport_id} (cur {cur:?} has={has})"
+                );
+            }
             {
                 let mut state = shared.state.write().unwrap();
                 // Bits 0..2 are relative X/Y/Z, bits 3 and 4 relative yaw and
@@ -1640,17 +1972,44 @@ fn handle_packet(
                 // The flags byte in Synchronize Player Position encodes which
                 // fields are *relative* (bits 0–4 for x/y/z/yaw/pitch). It does
                 // NOT carry an on-ground flag — that was a misreading of the
-                // protocol.  Resetting velocity on teleport is correct; the
-                // next physics tick recalculates on_ground from the world.
+                // protocol.  Resetting velocity on teleport is correct.
                 state.has_position = true;
+            }
+            // Recompute on_ground at the *new* spot before announcing it:
+            // the value still in state is the pre-teleport one, and
+            // echoing e.g. `true` for a correction into mid-air (or
+            // `false` for one onto solid ground) is one more disagreement
+            // for the server to correct back.
+            {
+                let (pos, flying) = {
+                    let s = shared.state.read().unwrap();
+                    (s.position, s.flying)
+                };
+                let on_ground = !flying && {
+                    let world = shared.world.read().unwrap();
+                    let half = physics::PLAYER_WIDTH / 2.0;
+                    world.box_collides(
+                        (pos.x - half, pos.y - 0.05, pos.z - half),
+                        (pos.x + half, pos.y, pos.z + half),
+                    )
+                };
+                shared.state.write().unwrap().on_ground = on_ground;
             }
             shared.awaiting_sync.store(false, Ordering::SeqCst);
             let (id, payload) = sb::confirm_teleportation(teleport_id);
             let _ = conn.write_packet(id, &payload);
-            // Vanilla clients follow the teleport confirm with an immediate
-            // Set Player Position-Rotation at the new spot.  Without it the
-            // Knight backend (Velocity + ViaVersion) sat silent for ~24 s
-            // and then dropped us, so announce the position right away.
+            if std::env::var_os("MENACE_TELEPORT_ANNOUNCE").is_none() {
+                return Ok(());
+            }
+            // Optional instant position announcement after a teleport.
+            // DEFAULT OFF: vanilla clients do not do this (their next
+            // tick's movement packet covers it), and on the Knight
+            // backend (Velocity + ViaVersion + Grim) the duplicate
+            // position+rotation packet right after the confirm broke
+            // Grim's input derivation — after the first teleport its
+            // prediction froze and every later step was pinned back
+            // (verified live, A/B).  Kept behind MENACE_TELEPORT_ANNOUNCE=1
+            // for diagnosis only.
             let (px, py, pz, yaw, pitch, on_ground) = {
                 let s = shared.state.read().unwrap();
                 (s.position.x, s.position.y, s.position.z, s.yaw, s.pitch, s.on_ground)
@@ -1737,10 +2096,12 @@ fn handle_packet(
                 shared.state.write().unwrap().container = None;
             }
         }
-        Packet::WindowItems { window_id, state_id, slots } => {
+        Packet::WindowItems { window_id, state_id, slots, carried } => {
             // window 0 is the player's inventory: hotbar is slots 36..=44
             if window_id == 0 {
                 let mut state = shared.state.write().unwrap();
+                state.inventory_state_id = state_id;
+                state.cursor_stack = ItemStack { item_id: carried.0, count: carried.1 };
                 state.inventory = full_player_inventory(&slots);
                 for (i, &(item_id, count)) in slots.iter().skip(36).take(9).enumerate() {
                     state.hotbar[i] = ItemStack { item_id, count };
@@ -1752,6 +2113,7 @@ fn handle_packet(
                 }
             } else {
                 let mut state = shared.state.write().unwrap();
+                state.cursor_stack = ItemStack { item_id: carried.0, count: carried.1 };
                 if let Some(container) = state.container.as_mut() {
                     if container.window_id == window_id {
                         container.slots = slots
@@ -1774,13 +2136,23 @@ fn handle_packet(
             item_id,
             count,
         } => {
-            if slot < 0 {
-                // slot -1 is the cursor stack; we do not track it
-                return Ok(());
-            }
             let stack = ItemStack { item_id, count };
             let mut state = shared.state.write().unwrap();
+            if slot < 0 {
+                // slot -1 is the cursor stack: remember what is being
+                // carried (and the window revision it arrived with).
+                state.cursor_stack = stack;
+                if window_id == 0 {
+                    state.inventory_state_id = state_id;
+                } else if let Some(container) = state.container.as_mut() {
+                    if container.window_id == window_id && state_id != 0 {
+                        container.state_id = state_id;
+                    }
+                }
+                return Ok(());
+            }
             if window_id == 0 {
+                state.inventory_state_id = state_id;
                 let index = slot as usize;
                 if index < state.inventory.len() {
                     state.inventory[index] = stack;
@@ -2138,17 +2510,59 @@ fn handle_packet(
             }
         }
         Packet::ResourcePack { uuid, .. } => {
-            // Answer "accepted" right away (vanilla keeps the pack pending
-            // otherwise) and follow with "successfully loaded" a few seconds
-            // later from the tick path.  An instant *decline* kicked players
-            // from some custom cores (Knight's skyblock backend threw an
-            // internal error on it), and the pack contents themselves are of
-            // no use to a headless bot.
-            let (id, payload) = sb::resource_pack_response(uuid, RESOURCE_PACK_ACCEPTED);
-            let _ = conn.write_packet(id, &payload);
-            *shared.pack_pending.lock().unwrap() = Some((uuid, Instant::now() + Duration::from_secs(3)));
+            // Default (`ignore`): send nothing — see the note on the
+            // `RESOURCE_PACK_*` constants.  The other modes exist for
+            // servers that stall without an answer.
+            match pack_mode().as_str() {
+                "ignore" => {}
+                "decline" => {
+                    let (id, payload) = sb::resource_pack_response(uuid, RESOURCE_PACK_DECLINED);
+                    let _ = conn.write_packet(id, &payload);
+                }
+                "loaded" => {
+                    let (id, payload) = sb::resource_pack_response(uuid, RESOURCE_PACK_LOADED);
+                    let _ = conn.write_packet(id, &payload);
+                }
+                "acceptloaded" => {
+                    let (id, payload) = sb::resource_pack_response(uuid, RESOURCE_PACK_ACCEPTED);
+                    let _ = conn.write_packet(id, &payload);
+                    let (id, payload) = sb::resource_pack_response(uuid, RESOURCE_PACK_LOADED);
+                    let _ = conn.write_packet(id, &payload);
+                }
+                _ => {
+                    let (id, payload) = sb::resource_pack_response(uuid, RESOURCE_PACK_ACCEPTED);
+                    let _ = conn.write_packet(id, &payload);
+                    *shared.pack_pending.lock().unwrap() =
+                        Some((uuid, Instant::now() + pack_delay()));
+                }
+            }
         }
-        Packet::PluginMessage { .. }
+        Packet::UpdateAttributes { entity_id, attributes } => {
+            let self_id = shared.state.read().unwrap().entity_id;
+            if entity_id == self_id {
+                let mut state = shared.state.write().unwrap();
+                for attr in &attributes {
+                    let v = attr.effective();
+                    if attr.key.ends_with("movement_speed") {
+                        state.movement_speed = v;
+                    } else if attr.key.ends_with("flying_speed") {
+                        state.flying_speed = v;
+                    }
+                }
+                if std::env::var_os("MENACE_TRACE").is_some() {
+                    let list: Vec<String> = attributes
+                        .iter()
+                        .map(|a| format!("{}={:.4}({:?})", a.key, a.effective(), a.modifiers.len()))
+                        .collect();
+                    eprintln!("[attrs] self {}: {}", entity_id, list.join(", "));
+                }
+            }
+        }
+        Packet::PluginMessage { channel, data } => {
+            if std::env::var_os("MENACE_TRACE").is_some() {
+                eprintln!("[plugin] {channel} ({} bytes)", data.len());
+            }
+        }
         | Packet::BundleDelimiter
         | Packet::Acknowledgement(_)
         | Packet::ServerData { .. }
@@ -2242,6 +2656,8 @@ mod tests {
             flying: shared.state.read().unwrap().flying,
             sequence: 0,
             last_move_sent: None,
+            last_input_flags: None,
+            ticks_since_posrot: 0,
             ticks_since_send: 0,
             digging: None,
             task: None,
@@ -2295,6 +2711,7 @@ mod tests {
                 window_id: 2,
                 state_id: 7,
                 slots: vec![(4, 1), (0, 0), (9, 3)],
+                carried: (0, 0),
             },
             &mut conn,
             &tx,
@@ -2373,6 +2790,7 @@ mod tests {
                 window_id: 0,
                 state_id: 3,
                 slots,
+                carried: (5, 2),
             },
             &mut conn,
             &tx,
@@ -2380,6 +2798,8 @@ mod tests {
         .unwrap();
         let state = shared.state.read().unwrap();
         assert_eq!(state.inventory.len(), 46);
+        assert_eq!(state.cursor_stack, ItemStack { item_id: 5, count: 2 });
+        assert_eq!(state.inventory_state_id, 3);
         assert_eq!(state.inventory[5], ItemStack { item_id: 301, count: 1 });
         assert_eq!(state.hotbar[0], ItemStack { item_id: 99, count: 12 });
         assert_eq!(state.inventory[36], ItemStack { item_id: 99, count: 12 });
@@ -2409,6 +2829,7 @@ mod tests {
                 window_id: 2,
                 state_id: 7,
                 slots: vec![(0, 0); 27],
+                carried: (0, 0),
             },
             &mut conn,
             &tx,

@@ -38,9 +38,10 @@ Works today, against a vanilla **1.20.1 (protocol 763)** server:
   off-hand) plus every opened chest/furnace/crafting table, with vanilla-style container clicks
   (`click_container` with `ClickMode::Pickup`/`QuickMove`/`Swap`/…)
 * chat, player list, entity spawn/move, health, deaths, respawn, world time
-* a browser client: WebGL2 renderer with Minecraft-accurate sky/clouds/stars,
-  exact box-UV entity models & animations, XP bar with centered level, mouse-look,
-  WASD, dig/place, chat, hotbar, block palette
+* a browser client: WebGL2 renderer with sky/clouds/stars, exact box-UV entity
+  models & animations, XP bar with centered level, mouse-look, WASD,
+  dig/place, first-person attack/interact/use, a player inventory screen (`E`),
+  the held-item name above the hotbar, chat, hotbar, block palette
 * local asset extractor (`tools/build_entity_assets.py`) to pull real 1.20.1
   entity & armor textures from a user-supplied client jar into gitignored
   `web/assets/entity/` and `web/assets/armor/`
@@ -48,8 +49,7 @@ Works today, against a vanilla **1.20.1 (protocol 763)** server:
 
 Not implemented (yet): other protocol versions, block *textures* (colours are derived from
 the vanilla texture averages plus biome tints), entity models/animation, sounds,
-container screens in the browser UI (the bot tracks them and exposes them as
-events/commands — see `docs/library.md`), and redstone-level prediction.
+and redstone-level prediction.
 
 ---
 
@@ -178,6 +178,11 @@ second-ish while the client runs — useful when something looks stuck.
 * **top-down view**: press `V` to switch. Left click walks to a spot, attacks a mob
   you click, or walks up to and right-clicks a chest (or other container/lever/door)
   you click. The bot paths around walls with A*; keyboard movement cancels an order.
+* **first person**: left click attacks the mob under the crosshair (else digs,
+  else swings), right click interacts with an entity / uses the held item on
+  the aimed block / uses it in air (eat, bow, compass menus...). `E` opens the
+  player inventory (click / right-click / shift-click / 1–9 swap / `Q` throw),
+  `Q` drops the held item, and the held item's name shows above the hotbar.
 * render distance is adjustable in the URL: `http://localhost:8080/?rd=6`
   (lower it on slow GPUs; `&auto=1` skips the intro overlay, `&fov=80` changes FOV)
 * the palette strip above the hotbar fills hotbar slots with creative items —
@@ -318,8 +323,9 @@ view model, entity light).
   paletted containers; the bot keeps an authoritative copy of every chunk it has
   been sent, because movement and collision are validated server-side and a
   client that disagrees gets corrected.
-* **Physics**: 20 ticks/s of vanilla-ish movement (gravity 0.08, drag 0.98,
-  walk 0.1 / sprint 0.13 per tick, 0.6×1.8 hitbox) with swept AABB collision
+* **Physics**: 20 ticks/s of vanilla movement (gravity 0.08, drag 0.98,
+  walk 0.2158 / sprint 0.2806 / sneak 0.0655 blocks per tick, 0.6 step-up,
+  0.6×1.8 hitbox) with swept AABB collision
   against the local world, plus the "don't move until the chunk you stand in has
   arrived" rule. Break times are held the way vanilla expects, otherwise the
   server silently rejects `Finish digging`.

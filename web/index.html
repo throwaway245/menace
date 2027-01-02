@@ -30,6 +30,7 @@
          placeholder="say something, or /command" hidden>
 
   <div id="bottom">
+    <div id="held-name" title="held item"></div>
     <div id="stats">
       <div id="hearts" title="health"></div>
       <div id="hunger" title="hunger"></div>
@@ -48,6 +49,31 @@
     </div>
     <div id="hotbar"></div>
   </div>
+
+  <div id="inventory" hidden>
+    <div class="inv-panel">
+      <div class="inv-head">
+        <span class="inv-title">Inventory</span>
+        <span class="inv-hint">click pick up / place &middot; right-click half &middot; shift-click quick-move &middot; 1&ndash;9 swap hovered &middot; Q drop &middot; E/Esc close</span>
+      </div>
+      <div class="inv-top">
+        <div class="inv-armor" id="inv-armor"></div>
+        <div class="inv-sep"></div>
+        <div class="inv-craft-area">
+          <div class="inv-craft-grid" id="inv-craft-grid"></div>
+          <div class="inv-arrow">&#10132;</div>
+          <div id="inv-result"></div>
+        </div>
+        <div class="inv-offhand-wrap">
+          <div class="inv-offhand-label">off</div>
+          <div id="inv-offhand"></div>
+        </div>
+      </div>
+      <div class="inv-main" id="inv-main"></div>
+      <div class="inv-hotbar-row" id="inv-hotbar"></div>
+    </div>
+  </div>
+  <div id="cursor-stack" hidden><canvas width="32" height="32"></canvas><span class="count"></span></div>
 </div>
 
 <div id="overlay">
@@ -60,7 +86,7 @@
       <li><b>W A S D</b> move</li>
       <li><b>Space</b> jump &middot; <b>Shift</b> sneak &middot; <b>Ctrl</b> sprint</li>
       <li><b>Mouse</b> look &middot; <b>Left click</b> dig &middot; <b>Right click</b> place</li>
-      <li><b>1–9</b> hotbar &middot; <b>T</b> chat &middot; <b>H</b> use item (open game menus!) &middot; <b>Tab</b> tab list &middot; <b>F3</b> debug &middot; <b>F1</b> HUD &middot; <b>F</b> fly &middot; <b>Esc</b> release mouse</li>
+      <li><b>1–9</b> hotbar &middot; <b>E</b> inventory &middot; <b>Q</b> drop &middot; <b>T</b> chat &middot; <b>Right-click</b> use item / interact &middot; <b>Left-click</b> attack &middot; <b>Tab</b> tab list &middot; <b>F3</b> debug &middot; <b>F1</b> HUD &middot; <b>F</b> fly &middot; <b>Esc</b> release mouse / close</li>
     </ul>
     <button id="play">Click to play</button>
   </div>

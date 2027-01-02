@@ -120,7 +120,9 @@ pub enum Command {
     Say(String),
     Perform(String),
     BreakBlock { x: i32, y: i32, z: i32 },
-    PlaceBlock { x: i32, y: i32, z: i32, face: Face },
+    PlaceBlock { x: i32, y: i32, z: i32, face: Face, cursor: (f32, f32, f32), hand: Hand },
+    /// Drop the held stack (or one item of it) like pressing Q.
+    DropItem { all: bool },
     UseItem(Hand),
     Attack { entity_id: i32 },
     /// Right-click an entity (trade with a villager, mount a horse, …) without

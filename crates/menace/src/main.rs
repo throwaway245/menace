@@ -652,6 +652,12 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                 println!("Pitch: {:.1}°", state.pitch);
             }
             "block" => {
+                if let (Some(x), Some(y), Some(z)) = (number(0), number(1), number(2)) {
+                    let world = bot.world();
+                    let state_id = world.get_block(x as i32, y as i32, z as i32);
+                    let name = menace_world::BlockTable::get().name(state_id);
+                    println!("block ({x}, {y}, {z}) = {name} (state {state_id})");
+                } else {
                 let state = bot.state();
                 let world = bot.world();
                 
@@ -677,6 +683,7 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
                     println!("Block at head ({}, {}, {}): Air", bx, head_y, bz);
                 } else {
                     println!("Block at head ({}, {}, {}): State {}", bx, head_y, bz, head_block);
+                }
                 }
             }
             "chunk" => {

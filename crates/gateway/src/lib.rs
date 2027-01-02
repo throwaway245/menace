@@ -482,9 +482,32 @@ fn handle_client_message(bot: &Arc<Bot>, text: &str) {
         "place" => {
             if let (Some(x), Some(y), Some(z)) = (int("x"), int("y"), int("z")) {
                 let face = Face::from_u8(int("face").unwrap_or(1) as u8);
-                bot.place_block(x as i32, y as i32, z as i32, face);
+                // optional hit position inside the block ([x,y,z], 0..1);
+                // older clients omit it and get the block centre
+                let cursor = match json.get("cursor") {
+                    Some(menace_json::Json::Array(a)) if a.len() == 3 => {
+                        let c = |i: usize| a[i].as_f64().unwrap_or(0.5).clamp(0.0, 1.0) as f32;
+                        (c(0), c(1), c(2))
+                    }
+                    _ => (0.5, 0.5, 0.5),
+                };
+                let offhand = int("hand").unwrap_or(0) == 1;
+                bot.place_block_with_cursor_hand(x as i32, y as i32, z as i32, face, cursor, offhand);
             }
         }
+        "swing" => {
+            let hand = if int("hand").unwrap_or(0) == 1 {
+                menace_bot::Hand::Off
+            } else {
+                menace_bot::Hand::Main
+            };
+            bot.swing_hand(hand);
+        }
+        "drop" => {
+            let all = json.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            bot.drop_held_item(all);
+        }
+        "close_container" => bot.close_container(),
         "attack" => {
             if let Some(id) = int("id") {
                 bot.attack(id as i32);

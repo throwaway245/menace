@@ -77,7 +77,7 @@ teleports back — that is the "my bot won't walk" symptom. So the bot:
 1. keeps an authoritative copy of every chunk it was sent (including the one it stands in — see
    `ready_to_move`; without it, it refuses to move rather than fall through the world),
 2. runs vanilla's movement maths (see `physics.rs`) for gravity, drag, jumping, sneaking, flying,
-3. sends `Set Player Position`/`Position and Rotation` every tick while moving,
+3. sends a movement packet (position/rotation/on-ground, smallest sufficient variant) every tick, like vanilla,
 4. treats every incoming `Synchronize Player Position` as truth and confirms its teleport id.
 
 ## Gateway: the browser wire format
