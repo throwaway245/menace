@@ -126,6 +126,17 @@ All notable changes to Menace are documented here.  The project follows
   register corrupts the stream as soon as reads and writes interleave).
   The Join Game wait also enforces its deadline now: it reads in 250 ms
   slices instead of blocking for the full socket timeout.
+- **Gateway WebSocket framing desynced on fragmented frames.** The
+  hand-written frame parser used exact reads per field and discarded
+  partially-read bytes when the 250 ms read timeout fired mid-frame,
+  permanently corrupting the stream (a stall during a large browser
+  command could wedge the connection until reconnect).  Inbound bytes
+  are now buffered and only complete frames consumed, so a frame
+  drip-fed over any number of read timeouts parses intact
+  (regression-tested).  The HTTP request reader got the same treatment
+  in reverse: a buffered reader slurped the first WebSocket frames past
+  the header terminator on upgrade and dropped them, so headers are now
+  read byte-by-byte with nothing over-read.
 
 ### Performance
 
@@ -168,7 +179,16 @@ All notable changes to Menace are documented here.  The project follows
     re-packing them through a per-section HashMap;
   - the player/entity snapshot interval dropped from 80 ms to 40 ms —
     entity state latency halves for negligible bandwidth; the client
-    interpolates the in-between frames.
+    interpolates the in-between frames;
+  - chat lines are encoded only from the slowest connected client's
+    cursor instead of re-encoding the whole 500-entry log on every pump
+    tick (and not at all while no page is connected).
+- **Browser reconnects skip the block-table decode.** The gateway re-sends
+  the block table with every full sync; when the bytes are identical to the
+  previous session's, the client keeps its existing state tables and meshes
+  immediately instead of re-interning ~28k block states.  Verified by
+  killing and restarting the gateway mid-session: the page resynced with
+  the table arrays untouched.
 
 ### Added
 

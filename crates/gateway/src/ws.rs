@@ -3,10 +3,10 @@
 //! Only what the client needs: text/binary messages, masking from the client,
 //! close and ping handling, and fragmentation reassembly.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::TcpStream;
 
-use crate::http::{base64_encode, read_exact_or_eof, Request};
+use crate::http::{base64_encode, Request};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -25,6 +25,12 @@ pub struct WebSocket {
     /// partial continuation buffer
     fragment: Vec<u8>,
     fragment_op: Option<OpCode>,
+    /// Bytes read from the socket but not yet consumed as a complete
+    /// frame.  Frames can be split across reads (and across read
+    /// timeouts — a timeout returns Ok(None) with the partial frame
+    /// retained here instead of discarding the bytes already read,
+    /// which used to corrupt the stream permanently).
+    inbox: Vec<u8>,
 }
 
 impl WebSocket {
@@ -62,6 +68,7 @@ impl WebSocket {
             stream,
             fragment: Vec::new(),
             fragment_op: None,
+            inbox: Vec::new(),
         })
     }
 
@@ -71,6 +78,7 @@ impl WebSocket {
             stream: self.stream.try_clone()?,
             fragment: Vec::new(),
             fragment_op: None,
+            inbox: Vec::new(),
         })
     }
 
@@ -123,43 +131,68 @@ impl WebSocket {
         self.stream.flush()
     }
 
-    /// Read the next application message.  Returns `Ok(None)` when no complete
-    /// message is available yet (read timeout) so callers can do other work.
+    /// Top up the inbox from the socket.  Ok(true) = bytes arrived,
+    /// Ok(false) = read timeout with nothing (yet) to show for it.
+    fn fill_inbox(&mut self) -> std::io::Result<bool> {
+        let mut buf = [0u8; 16 * 1024];
+        match self.stream.read(&mut buf) {
+            Ok(0) => Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "client closed the socket",
+            )),
+            Ok(n) => {
+                self.inbox.extend_from_slice(&buf[..n]);
+                Ok(true)
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Read the next application message.  Returns `Ok(None)` when no
+    /// complete message is available yet (read timeout) so callers can
+    /// do other work; any partial frame stays buffered in `inbox` and
+    /// is resumed on the next call, however the bytes were segmented.
     pub fn read_message(&mut self) -> std::io::Result<Option<Message>> {
         loop {
-            let header: [u8; 2];
-            match read_exact_or_eof(&mut self.stream, 2) {
-                Ok(Some(h)) => header = [h[0], h[1]],
-                Ok(None) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "client closed the socket",
-                    ))
+            if self.inbox.len() < 2 {
+                if !self.fill_inbox()? {
+                    return Ok(None);
                 }
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    return Ok(None)
-                }
-                Err(e) => return Err(e),
+                continue;
             }
-
-            let fin = header[0] & 0x80 != 0;
-            let opcode = header[0] & 0x0F;
-            let masked = header[1] & 0x80 != 0;
-            let mut len = (header[1] & 0x7F) as usize;
-
+            let b0 = self.inbox[0];
+            let b1 = self.inbox[1];
+            let fin = b0 & 0x80 != 0;
+            let opcode = b0 & 0x0F;
+            let masked = b1 & 0x80 != 0;
+            let mut offset = 2usize;
+            let mut len = (b1 & 0x7F) as u64;
             if len == 126 {
-                let ext = read_exact_or_eof(&mut self.stream, 2)?
-                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"))?;
-                len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
+                if self.inbox.len() < offset + 2 {
+                    if !self.fill_inbox()? {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                len = u16::from_be_bytes([self.inbox[offset], self.inbox[offset + 1]]) as u64;
+                offset += 2;
             } else if len == 127 {
-                let ext = read_exact_or_eof(&mut self.stream, 8)?
-                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"))?;
+                if self.inbox.len() < offset + 8 {
+                    if !self.fill_inbox()? {
+                        return Ok(None);
+                    }
+                    continue;
+                }
                 let mut bytes = [0u8; 8];
-                bytes.copy_from_slice(&ext);
-                len = u64::from_be_bytes(bytes) as usize;
+                bytes.copy_from_slice(&self.inbox[offset..offset + 8]);
+                len = u64::from_be_bytes(bytes);
+                offset += 8;
             }
             if len > 64 * 1024 * 1024 {
                 return Err(std::io::Error::new(
@@ -167,17 +200,32 @@ impl WebSocket {
                     "frame too large",
                 ));
             }
-
+            let len = len as usize;
+            if masked && self.inbox.len() < offset + 4 {
+                if !self.fill_inbox()? {
+                    return Ok(None);
+                }
+                continue;
+            }
             let mask = if masked {
-                let key = read_exact_or_eof(&mut self.stream, 4)?
-                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"))?;
-                [key[0], key[1], key[2], key[3]]
+                let m = [
+                    self.inbox[offset],
+                    self.inbox[offset + 1],
+                    self.inbox[offset + 2],
+                    self.inbox[offset + 3],
+                ];
+                offset += 4;
+                m
             } else {
                 [0, 0, 0, 0]
             };
-
-            let mut payload = read_exact_or_eof(&mut self.stream, len)?
-                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"))?;
+            if self.inbox.len() < offset + len {
+                if !self.fill_inbox()? {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let mut payload: Vec<u8> = self.inbox.drain(..offset + len).skip(offset).collect();
             if masked {
                 for (i, byte) in payload.iter_mut().enumerate() {
                     *byte ^= mask[i % 4];
@@ -250,6 +298,66 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragmented_frames_survive_read_timeouts() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        fn masked_text(payload: &[u8]) -> Vec<u8> {
+            let mask = [1u8, 2, 3, 4];
+            let mut frame = vec![0x81u8, 0x80 | payload.len() as u8];
+            frame.extend_from_slice(&mask);
+            for (i, b) in payload.iter().enumerate() {
+                frame.push(b ^ mask[i % 4]);
+            }
+            frame
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            let mut ws = WebSocket {
+                stream,
+                fragment: Vec::new(),
+                fragment_op: None,
+                inbox: Vec::new(),
+            };
+            let mut got = Vec::new();
+            for _ in 0..400 {
+                match ws.read_message().unwrap() {
+                    Some(m) => {
+                        got.push(String::from_utf8(m.data).unwrap());
+                        if got.len() == 2 {
+                            break;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            got
+        });
+
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let f1 = masked_text(b"hello");
+        // Drip the first frame in pieces, each gap longer than the
+        // server's 50ms read timeout: the old parser discarded the
+        // partial header on timeout and desynced the whole stream.
+        client.write_all(&f1[..1]).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        client.write_all(&f1[1..4]).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        client.write_all(&f1[4..]).unwrap();
+        client
+            .write_all(&masked_text(b"world!"))
+            .unwrap();
+        assert_eq!(server.join().unwrap(), vec!["hello".to_string(), "world!".to_string()]);
+    }
 
     #[test]
     fn accept_key_matches_rfc_example() {

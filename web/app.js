@@ -413,6 +413,23 @@ function makeTexture(name, face) {
 let officialAtlas = null;        // { img, blocks } once loaded
 let officialReady = false;       // set once the attempt has finished
 let pendingBlockTable = null;    // block table that arrived before the atlas
+let lastBlockTableBuffer = null; // bytes of the last decoded table
+
+/// True when `buffer` is byte-identical to the table this session
+/// already decoded.  A reconnect re-sends the table with the full
+/// sync; when it matches, the existing state tables stay valid and
+/// the ~28k-state decode (name interning + table builds) is skipped.
+function blockTableMatches(buffer) {
+  if (!lastBlockTableBuffer || lastBlockTableBuffer.byteLength !== buffer.byteLength) {
+    return false;
+  }
+  const a = new Uint8Array(lastBlockTableBuffer);
+  const b = new Uint8Array(buffer);
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 const officialSlots = new Map(); // official tile index -> runtime slot
 
 function loadOfficialAtlas() {
@@ -665,6 +682,7 @@ function decodeBlockTable(buffer) {
   for (let i = 0; i < stateCount; i++) {
     if (shapeOfState[i] === SHAPE.AIR) { blocks.airState = i; break; }
   }
+  lastBlockTableBuffer = buffer;
   blocks.ready = true;
   buildStateTables();
 }
@@ -2372,6 +2390,9 @@ function connect() {
 function handleBinary(dv) {
   const kind = dv.getUint8(0);
   if (kind === 0x10) {
+    // Reconnect fast path: keep meshing against the tables from the
+    // previous session when the gateway re-sends the identical table.
+    if (blocks.ready && blockTableMatches(dv.buffer)) return;
     // the faces come from the official atlas, so wait for it
     if (officialReady) decodeBlockTable(dv.buffer);
     else pendingBlockTable = dv.buffer;

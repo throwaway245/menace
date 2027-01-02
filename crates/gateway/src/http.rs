@@ -5,7 +5,7 @@
 //! responses, which keeps the dependency list at zero for this crate (only
 //! `sha1` is used, for the WebSocket accept key).
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -84,13 +84,37 @@ fn status_error(kind: std::io::ErrorKind, message: impl Into<String>) -> std::io
     std::io::Error::new(kind, message.into())
 }
 
+/// Read one header line byte-by-byte.  Deliberately unbuffered: a
+/// buffered reader slurps past the header terminator, and for a
+/// WebSocket upgrade those extra bytes are already frames — dropping
+/// them desyncs the connection before it starts.  Headers here are
+/// capped at 32KB total, so the syscall-per-byte cost is noise.
+fn read_header_line(stream: &mut TcpStream, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                buf.push(byte[0]);
+                if byte[0] == b'\n' || buf.len() >= limit {
+                    break;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(buf)
+}
+
 pub fn read_request(stream: &mut TcpStream) -> std::io::Result<Request> {
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 {
+    let line_bytes = read_header_line(stream, MAX_REQUEST_LINE);
+    let line_bytes = line_bytes?;
+    if line_bytes.is_empty() {
         return Err(status_error(std::io::ErrorKind::UnexpectedEof, "empty request"));
     }
+    let line = String::from_utf8_lossy(&line_bytes).into_owned();
     if line.len() > MAX_REQUEST_LINE {
         return Err(status_error(std::io::ErrorKind::InvalidData, "request line too long"));
     }
@@ -105,10 +129,11 @@ pub fn read_request(stream: &mut TcpStream) -> std::io::Result<Request> {
     let mut headers = Vec::new();
     let mut total = 0usize;
     loop {
-        let mut header = String::new();
-        if reader.read_line(&mut header)? == 0 {
+        let header_bytes = read_header_line(stream, MAX_HEADER_LINE)?;
+        if header_bytes.is_empty() {
             break;
         }
+        let header = String::from_utf8_lossy(&header_bytes).into_owned();
         total += header.len();
         if header.len() > MAX_HEADER_LINE || total > MAX_HEADERS_TOTAL {
             return Err(status_error(std::io::ErrorKind::InvalidData, "headers too large"));
