@@ -801,25 +801,39 @@ fn pump_loop(bot: Arc<Bot>, clients: Arc<Mutex<Vec<Client>>>, shutdown: Arc<Atom
 
         // --- chat (per-client cursors: a client whose cursor is not
         // positioned yet is still in its full-sync pass and gets the
-        // backlog from there, never a duplicate stream from here)
-        let chat_entries: Vec<(u64, Outgoing)> = {
-            ptrace(10);
-            let log = bot.shared().chat.read().unwrap();
-            ptrace(11);
-            log.iter()
-                .map(|entry| {
-                    (
-                        entry.seq,
-                        Outgoing::Text(proto::encode_chat(
+        // backlog from there, never a duplicate stream from here).
+        // Encode only from the slowest positioned client's cursor:
+        // older entries have already been delivered to everyone who
+        // could still receive them, and re-encoding the whole
+        // 500-entry log every pump tick was pure waste.  With no
+        // positioned client there is nobody to encode for — the log
+        // retains its tail and the next full sync replays it.
+        let min_cursor = {
+            let list = clients.lock().unwrap();
+            list.iter().filter_map(|client| client.chat_seq).min()
+        };
+        let chat_entries: Vec<(u64, Outgoing)> = match min_cursor {
+            None => Vec::new(),
+            Some(min_cursor) => {
+                ptrace(10);
+                let log = bot.shared().chat.read().unwrap();
+                ptrace(11);
+                log.iter()
+                    .filter(|entry| entry.seq >= min_cursor)
+                    .map(|entry| {
+                        (
                             entry.seq,
-                            &entry.plain,
-                            &entry.raw_json,
-                            entry.sender_name.as_deref(),
-                            entry.overlay,
-                        )),
-                    )
-                })
-                .collect()
+                            Outgoing::Text(proto::encode_chat(
+                                entry.seq,
+                                &entry.plain,
+                                &entry.raw_json,
+                                entry.sender_name.as_deref(),
+                                entry.overlay,
+                            )),
+                        )
+                    })
+                    .collect()
+            }
         };
         if !chat_entries.is_empty() {
             let mut list = clients.lock().unwrap();
