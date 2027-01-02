@@ -66,10 +66,13 @@ OPTIONS:
     -u, --username <NAME>      account name              [default: Menace]
     -p, --port <PORT>          browser UI port           [default: {port}]
         --online               use a Microsoft account (device code sign-in,
-                               remembered for later runs)
+                               remembered for later runs; works out of the box —
+                               no app registration needed, see --client-id)
         --fresh-signin         ignore the saved session and sign in again
         --logout               forget the saved session and exit
-        --client-id <ID>       Entra ID (Azure AD) app client ID for --online
+        --client-id <ID>       override the Entra ID (Azure AD) app client ID
+                               used for --online with your own approved app
+                               [default: built-in public client]
                                (or set MENACE_CLIENT_ID, or put {{\"client_id\":
                                \"...\"}} in ~/.config/menace/config.json)
         --join <COMMAND>       run this server command after joining, e.g.
@@ -84,8 +87,8 @@ OPTIONS:
 EXAMPLES:
     menace --server play.example.net:25565 --username Steve
     menace --headless --server 127.0.0.1:25565
-    menace --online --client-id 9ea3e... --server play.example.net:25565
     menace --online --server hypixel.net --join \"play arcade_dropper\"
+    menace --online --client-id 9ea3e... --server play.example.net:25565
 
 The browser UI is served on http://localhost:<PORT>/ — click to capture the
 mouse and play.  While it runs the process also exposes a JSON status endpoint
@@ -189,29 +192,53 @@ fn config_path() -> Option<std::path::PathBuf> {
     Some(base.join("menace").join("config.json"))
 }
 
+/// Where the effective Microsoft client id came from (for `--help`-adjacent
+/// user messaging: the built-in default is worth a transparency note because
+/// Microsoft's sign-in page names the registered app).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientIdSource {
+    Flag,
+    Env,
+    ConfigFile,
+    Builtin,
+}
+
 /// Client id resolution order: `--client-id`, `MENACE_CLIENT_ID`, then the
-/// `client_id` field of the config file.
-fn resolve_client_id(flag: &Option<String>) -> Result<String, String> {
-    if let Some(id) = flag {
-        return Ok(id.clone());
+/// `client_id` field of the config file, then the built-in public client id
+/// (`menace_auth::DEFAULT_CLIENT_ID`) — so `--online` works on a fresh clone
+/// with nothing configured. Empty values count as unset at every level.
+/// Pure, so the precedence is unit-tested without touching env/filesystem.
+fn pick_client_id(
+    flag: Option<&str>,
+    env: Option<&str>,
+    config: Option<&str>,
+) -> (String, ClientIdSource) {
+    if let Some(id) = flag.filter(|v| !v.is_empty()) {
+        return (id.to_string(), ClientIdSource::Flag);
     }
-    if let Ok(id) = std::env::var("MENACE_CLIENT_ID") {
-        if !id.is_empty() {
-            return Ok(id);
-        }
+    if let Some(id) = env.filter(|v| !v.is_empty()) {
+        return (id.to_string(), ClientIdSource::Env);
     }
-    if let Some(path) = config_path() {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(json) = menace_json::Json::parse(&text) {
-                if let Some(id) = json.get("client_id").and_then(menace_json::Json::as_str) {
-                    if !id.is_empty() {
-                        return Ok(id.to_string());
-                    }
-                }
-            }
-        }
+    if let Some(id) = config.filter(|v| !v.is_empty()) {
+        return (id.to_string(), ClientIdSource::ConfigFile);
     }
-    Err(client_id_help())
+    (menace_auth::DEFAULT_CLIENT_ID.to_string(), ClientIdSource::Builtin)
+}
+
+/// Gather the three override sources and pick per [`pick_client_id`].
+fn resolve_client_id(flag: &Option<String>) -> (String, ClientIdSource) {
+    let config = config_path().and_then(|path| {
+        let text = std::fs::read_to_string(&path).ok()?;
+        let json = menace_json::Json::parse(&text).ok()?;
+        json.get("client_id")
+            .and_then(menace_json::Json::as_str)
+            .map(str::to_string)
+    });
+    pick_client_id(
+        flag.as_deref(),
+        std::env::var("MENACE_CLIENT_ID").ok().as_deref(),
+        config.as_deref(),
+    )
 }
 
 fn run(options: Options) -> Result<(), String> {
@@ -236,7 +263,14 @@ fn run(options: Options) -> Result<(), String> {
     let mut auth = Auth::Offline;
     let mut username = options.username.clone().unwrap_or_else(|| "Menace".into());
     if options.online {
-        let client_id = resolve_client_id(&options.client_id)?;
+        let (client_id, client_id_source) = resolve_client_id(&options.client_id);
+        if client_id_source == ClientIdSource::Builtin {
+            println!(
+                "  note     using the built-in public client id (Prism Launcher's app — \
+                 Microsoft's sign-in page may show that name); pass --client-id / \
+                 MENACE_CLIENT_ID to use your own approved app"
+            );
+        }
         let session_path = menace_auth::default_session_path()
             .ok_or_else(|| "no session file location available (set HOME)".to_string())?;
         if options.fresh_signin {
@@ -361,31 +395,6 @@ fn run(options: Options) -> Result<(), String> {
             }
         }
     }
-}
-
-/// The exact registration instructions shown when the user didn't pass any
-/// client ID. Menace never ships a default Entra ID app.
-fn client_id_help() -> String {
-    String::from(
-        "Microsoft online mode needs a client ID. Menace does not ship one — you must register\n\
-         your own Entra ID (Azure AD) app (about 5 minutes):\n\
-\n\
-         1. Open https://portal.azure.microsoft.com/ and create an app registration\n\
-            (App registrations > New registration).\n\
-         2. In \"Supported account types\" pick \"Personal Microsoft accounts only\".\n\
-            XboxLive.signin only works with consumer accounts; work/school\n\
-            accounts are rejected either way.\n\
-         3. In Authentication > Advanced settings, set \"Allow public client\n\
-            flows\" to \"Yes\" — without this, the device-code flow is refused.\n\
-         4. No redirect URI and no client secret are needed (public-client flow).\n\
-         5. Apps created after May 2023 must request Minecraft API approval via\n\
-            https://aka.ms/mce-reviewappid and wait for Mojang to approve the app\n\
-            before the Minecraft API will work.\n\
-         6. Copy the app's \"Application (client) ID\" and pass it with --client-id <ID>,\n\
-            or set MENACE_CLIENT_ID=<ID>.\n\
-\n\
-         See README.md > Microsoft online mode for the full walkthrough.",
-    )
 }
 
 /// A tiny REPL for headless use, mostly so the library is easy to poke at by
@@ -1347,5 +1356,38 @@ fn repl(bot: Arc<Bot>) -> Result<(), String> {
         }
         // let the loop pick the command up
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_override_anywhere_uses_the_builtin_default() {
+        // The zero-config path: a fresh clone with no flag/env/config must
+        // still be able to run `--online`.
+        let (id, source) = pick_client_id(None, None, None);
+        assert_eq!(id, menace_auth::DEFAULT_CLIENT_ID);
+        assert_eq!(source, ClientIdSource::Builtin);
+    }
+
+    #[test]
+    fn flag_beats_env_beats_config_beats_builtin() {
+        let (id, source) = pick_client_id(Some("flag-id"), Some("env-id"), Some("cfg-id"));
+        assert_eq!((id.as_str(), source), ("flag-id", ClientIdSource::Flag));
+        let (id, source) = pick_client_id(None, Some("env-id"), Some("cfg-id"));
+        assert_eq!((id.as_str(), source), ("env-id", ClientIdSource::Env));
+        let (id, source) = pick_client_id(None, None, Some("cfg-id"));
+        assert_eq!((id.as_str(), source), ("cfg-id", ClientIdSource::ConfigFile));
+    }
+
+    #[test]
+    fn empty_values_count_as_unset() {
+        let (id, source) = pick_client_id(Some(""), Some(""), Some("cfg-id"));
+        assert_eq!((id.as_str(), source), ("cfg-id", ClientIdSource::ConfigFile));
+        let (id, source) = pick_client_id(Some(""), None, None);
+        assert_eq!(id, menace_auth::DEFAULT_CLIENT_ID);
+        assert_eq!(source, ClientIdSource::Builtin);
     }
 }

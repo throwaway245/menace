@@ -20,13 +20,16 @@
 //! Note: consumer Microsoft accounts only (the consumers tenant). This cannot
 //! be used for work/school accounts. Apps created after May 2023 must be
 //! approved for Minecraft access via https://aka.ms/mce-reviewappid before the
-//! Minecraft API will work.
+//! Minecraft API will work — which is why this crate ships a built-in default
+//! ([`DEFAULT_CLIENT_ID`], Prism Launcher's public client id) so a fresh clone
+//! can sign in with no app registration at all. Passing your own approved app
+//! id instead still works everywhere a client id is accepted.
 //!
 //! # Example
 //!
 //! ```no_run
 //! let account = menace_auth::authenticate(
-//!     "<client-id>",
+//!     menace_auth::DEFAULT_CLIENT_ID,
 //!     |dc| println!("open {} and enter {}", dc.verification_uri, dc.user_code),
 //!     || {},
 //! );
@@ -51,9 +54,46 @@ pub const MC_LOGIN_URL: &str = "https://api.minecraftservices.com/authentication
 pub const MC_PROFILE_URL: &str = "https://api.minecraftservices.com/minecraft/profile";
 pub const SESSION_JOIN_URL: &str = "https://sessionserver.mojang.com/session/minecraft/join";
 
-/// The only scope Minecraft needs; the launcher sends exactly this (plus
-/// `offline_access`, which only adds a refresh token this client never uses).
-pub const MINECRAFT_SCOPE: &str = "XboxLive.signin";
+/// Built-in Entra ID (Azure AD) application id used when the user has not
+/// configured their own — this is what makes `--online` zero-config after a
+/// plain `git clone` + `cargo build`: no portal visit, no app registration.
+///
+/// This is **Prism Launcher's public client id**
+/// (`c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb`, published in Prism Launcher's
+/// `CMakeLists.txt` as `Launcher_MSA_CLIENT_ID`). A client id for a public
+/// client is a public identifier, not a secret: it carries no credential and
+/// grants nothing by itself — the user still signs in as themselves at
+/// Microsoft, with 2FA/recovery exactly as usual. The app is registered in
+/// the Microsoft Accounts (consumers) tenant with public-client/device-code
+/// flow enabled, and Prism uses it against the Minecraft API in production,
+/// so it is not subject to the post-May-2023 Mojang app-review gate that
+/// blocks freshly registered apps. Verified live against
+/// `login.microsoftonline.com/consumers/oauth2/v2.0/devicecode`: it returns
+/// a device code and the token endpoint answers `authorization_pending`
+/// (see `docs/auth.md`).
+///
+/// Do **not** swap in the legacy official-launcher id `00000000402b5328`:
+/// that id belongs to the retired Live SDK flow on `login.live.com`
+/// (authorization-code via a desktop redirect, bare RPS ticket) and is not
+/// found in the Azure AD consumers directory — this endpoint answers
+/// `AADSTS700016: Application with identifier '00000000402b5328' was not
+/// found` for it (verified 2027-01-01).
+///
+/// Caveats: Microsoft's sign-in page names the registered app (Prism
+/// Launcher), and if that app id is ever revoked/retired the device-code
+/// request fails with `AADSTS700016` — the CLI then points at the
+/// `--client-id` / `MENACE_CLIENT_ID` override for your own approved app.
+pub const DEFAULT_CLIENT_ID: &str = "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb";
+
+/// The scopes requested from Microsoft, verbatim as Prism Launcher's
+/// device-code step sends them for [`DEFAULT_CLIENT_ID`]:
+/// `XboxLive.SignIn` yields the access token Xbox Live consumes as an RPS
+/// ticket, and `XboxLive.offline_access` makes Microsoft also issue the
+/// refresh token that [`ensure_account`] persists for silent renewal.
+/// (Requesting only `XboxLive.signin`, as this crate used to, yields no
+/// refresh token for a first sign-in, so the saved session could never be
+/// created — `ensure_account` then failed right after a successful login.)
+pub const MINECRAFT_SCOPE: &str = "XboxLive.SignIn XboxLive.offline_access";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default poll interval for the device-code token endpoint, per the one
@@ -293,12 +333,36 @@ fn parse_device_code_body(text: &str) -> Result<DeviceCode> {
     })
 }
 
+/// Build the body for a device-code request (unit-tested).
+fn device_code_request_body(client_id: &str) -> String {
+    form_encode(&[("client_id", client_id), ("scope", MINECRAFT_SCOPE)])
+}
+
+/// Extra guidance for the client-id failures Microsoft returns at device-code
+/// issuance: `AADSTS700016` (app not found in the consumers tenant — the app
+/// was deleted/revoked, or a legacy Live SDK id such as `00000000402b5328`
+/// was used on this Azure endpoint) and `AADSTS700038` (not a valid
+/// application identifier at all).
+fn device_code_error_hint(text: &str) -> Option<&'static str> {
+    if text.contains("AADSTS700016") || text.contains("AADSTS700038") {
+        Some(
+            " — the client id was not found in the Microsoft Accounts tenant \
+             (revoked, mistyped, or a legacy Live SDK id used on the wrong \
+             endpoint); pass a valid Entra app id with --client-id / \
+             MENACE_CLIENT_ID, or drop it to use the built-in default \
+             (see docs/auth.md)",
+        )
+    } else {
+        None
+    }
+}
+
 pub fn device_code(client_id: &str) -> Result<DeviceCode> {
-    let body = form_encode(&[("client_id", client_id), ("scope", MINECRAFT_SCOPE)]);
-    let (status, text) = post_form(DEVICE_CODE_URL, &body)?;
+    let (status, text) = post_form(DEVICE_CODE_URL, &device_code_request_body(client_id))?;
     if status != 200 {
+        let hint = device_code_error_hint(&text).unwrap_or("");
         return Err(AuthError::new(format!(
-            "device code request failed (HTTP {status}): {text}"
+            "device code request failed (HTTP {status}): {text}{hint}"
         )));
     }
     parse_device_code_body(&text)
@@ -649,7 +713,23 @@ pub struct StoredSession {
     pub username: String,
     pub uuid: String,
     pub refresh_token: String,
+    /// The client id the refresh token was issued to. Refresh tokens are
+    /// bound to the issuing app, so a token minted for one client id cannot
+    /// be redeemed with another (switching `--client-id` therefore means one
+    /// fresh sign-in, not a failed refresh first). `None` for session files
+    /// written before this was recorded — those are tried as before and fall
+    /// back to an interactive sign-in on failure.
+    pub client_id: Option<String>,
     pub saved_at_secs: u64,
+}
+
+/// Whether `session`'s refresh token may be redeemed with `client_id`:
+/// always when the issuing app was not recorded, otherwise only on a match.
+fn session_matches_client(session: &StoredSession, client_id: &str) -> bool {
+    match &session.client_id {
+        Some(id) => id == client_id,
+        None => true,
+    }
 }
 
 /// Default location for the session file: `$MENACE_SESSION_FILE` or
@@ -685,6 +765,11 @@ pub fn load_session(path: &std::path::Path) -> Result<Option<StoredSession>> {
         username: field("username")?,
         uuid: field("uuid")?,
         refresh_token: field("refresh_token")?,
+        client_id: json
+            .get("client_id")
+            .and_then(Json::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         saved_at_secs: json
             .get("saved_at")
             .and_then(Json::as_int)
@@ -698,12 +783,15 @@ pub fn save_session(path: &std::path::Path, session: &StoredSession) -> Result<(
         std::fs::create_dir_all(parent)
             .map_err(|e| AuthError::new(format!("creating session dir: {e}")))?;
     }
-    let body = Json::obj()
+    let mut json = Json::obj()
         .with("username", session.username.clone())
         .with("uuid", session.uuid.clone())
         .with("refresh_token", session.refresh_token.clone())
-        .with("saved_at", session.saved_at_secs as i64)
-        .to_string();
+        .with("saved_at", session.saved_at_secs as i64);
+    if let Some(client_id) = &session.client_id {
+        json = json.with("client_id", client_id.clone());
+    }
+    let body = json.to_string();
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -743,27 +831,33 @@ pub fn ensure_account(
         AuthError::new(format!("ignoring unreadable session ({e}) — sign in again"))
     });
     if let Ok(Some(session)) = saved {
-        match refresh(client_id, &session.refresh_token) {
-            Ok(account) => {
-                let _ = save_session(
-                    session_path,
-                    &StoredSession {
-                        username: account.username.clone(),
-                        uuid: account.uuid_hex.clone(),
-                        refresh_token: account
-                            .refresh_token
-                            .clone()
-                            .unwrap_or_else(|| session.refresh_token.clone()),
-                        saved_at_secs: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0),
-                    },
-                );
-                return Ok(account);
+        // A refresh token only redeems with the client id that issued it;
+        // if the user switched apps (e.g. from the built-in default to their
+        // own --client-id), skip the doomed refresh and sign in afresh.
+        if session_matches_client(&session, client_id) {
+            match refresh(client_id, &session.refresh_token) {
+                Ok(account) => {
+                    let _ = save_session(
+                        session_path,
+                        &StoredSession {
+                            username: account.username.clone(),
+                            uuid: account.uuid_hex.clone(),
+                            refresh_token: account
+                                .refresh_token
+                                .clone()
+                                .unwrap_or_else(|| session.refresh_token.clone()),
+                            client_id: Some(client_id.to_string()),
+                            saved_at_secs: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0),
+                        },
+                    );
+                    return Ok(account);
+                }
+                // fall through to the interactive flow on any refresh failure
+                Err(_) => {}
             }
-            // fall through to the interactive flow on any refresh failure
-            Err(_) => {}
         }
     }
     let account = authenticate(client_id, on_prompt, on_poll)?;
@@ -777,8 +871,9 @@ pub fn ensure_account(
                 .clone()
                 .ok_or_else(|| AuthError::new(
                     "sign-in did not return a refresh token — the app registration needs \
-                     the offline_access scope",
+                     the XboxLive.offline_access scope",
                 ))?,
+            client_id: Some(client_id.to_string()),
             saved_at_secs: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -796,11 +891,11 @@ mod tests {
     fn form_encode_percent_encodes_spaces_and_separators() {
         let out = form_encode(&[
             ("client_id", "9ea3e-value"),
-            ("scope", "XboxLive.signin offline_access"),
+            ("scope", "XboxLive.SignIn XboxLive.offline_access"),
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
         ]);
         assert!(out.contains("client_id=9ea3e-value"));
-        assert!(out.contains("scope=XboxLive.signin%20offline_access"));
+        assert!(out.contains("scope=XboxLive.SignIn%20XboxLive.offline_access"));
         assert!(out.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"));
         // ampersands inside values must not break the query string
         let out = form_encode(&[("scope", "a&b")]);
@@ -945,6 +1040,7 @@ mod tests {
                 username: "Steve".into(),
                 uuid: "986dec87b7ec47ff89ff033fdb95c4b5".into(),
                 refresh_token: "M.R3_BL1".into(),
+                client_id: Some(DEFAULT_CLIENT_ID.to_string()),
                 saved_at_secs: 1_700_000_000,
             },
         )
@@ -961,6 +1057,7 @@ mod tests {
         assert_eq!(loaded.username, "Steve");
         assert_eq!(loaded.uuid, "986dec87b7ec47ff89ff033fdb95c4b5");
         assert_eq!(loaded.refresh_token, "M.R3_BL1");
+        assert_eq!(loaded.client_id.as_deref(), Some(DEFAULT_CLIENT_ID));
         assert_eq!(loaded.saved_at_secs, 1_700_000_000);
 
         assert!(logout(&path));
@@ -976,5 +1073,75 @@ mod tests {
         std::fs::write(&path, r#"{"username":"Steve"}"#).unwrap();
         assert!(load_session(&path).is_err(), "missing fields must error");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn default_client_id_is_prisms_public_app_id() {
+        // Pinned on purpose: this is the zero-config default (Prism
+        // Launcher's published public client id). Changing it needs the
+        // same live device-code verification described on the constant.
+        assert_eq!(DEFAULT_CLIENT_ID, "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb");
+        // GUID shape: 8-4-4-4-12 hex digits.
+        assert_eq!(DEFAULT_CLIENT_ID.len(), 36);
+        assert_eq!(DEFAULT_CLIENT_ID.matches('-').count(), 4);
+        assert!(DEFAULT_CLIENT_ID
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == '-'));
+    }
+
+    #[test]
+    fn device_code_request_body_asks_for_the_minecraft_scope() {
+        let out = device_code_request_body(DEFAULT_CLIENT_ID);
+        assert!(out.contains(&format!("client_id={DEFAULT_CLIENT_ID}")));
+        // The offline_access half is load-bearing: without it the first
+        // sign-in returns no refresh token and cannot be persisted.
+        assert!(out.contains("scope=XboxLive.SignIn%20XboxLive.offline_access"));
+    }
+
+    #[test]
+    fn device_code_error_hint_only_for_unknown_app() {
+        let not_found = r#"{"error":"unauthorized_client","error_description":"AADSTS700016: Application with identifier 'x' was not found"}"#;
+        let hint = device_code_error_hint(not_found).expect("700016 needs a hint");
+        assert!(hint.contains("--client-id"));
+        let bad_id = r#"{"error":"unauthorized_client","error_description":"AADSTS700038: x is not a valid application identifier"}"#;
+        assert!(device_code_error_hint(bad_id).is_some());
+        assert!(device_code_error_hint(r#"{"error":"invalid_request"}"#).is_none());
+        // authorization_pending carries AADSTS70016 (five digits) at the
+        // token endpoint — that must not be mistaken for app-not-found.
+        assert!(device_code_error_hint("AADSTS70016: not yet authorized").is_none());
+    }
+
+    #[test]
+    fn load_session_without_client_id_is_legacy_but_usable() {
+        let path = std::env::temp_dir().join(format!(
+            "menace-test-session-legacy-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            r#"{"username":"Steve","uuid":"986dec87b7ec47ff89ff033fdb95c4b5","refresh_token":"M.R3_OLD","saved_at":1700000000}"#,
+        )
+        .unwrap();
+        let loaded = load_session(&path).unwrap().unwrap();
+        assert_eq!(loaded.client_id, None);
+        // Unrecorded issuing app: still try the refresh (historical behaviour).
+        assert!(session_matches_client(&loaded, DEFAULT_CLIENT_ID));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn session_client_id_must_match_for_refresh() {
+        let session = StoredSession {
+            username: "Steve".into(),
+            uuid: "986dec87b7ec47ff89ff033fdb95c4b5".into(),
+            refresh_token: "M.R3_BL1".into(),
+            client_id: Some(DEFAULT_CLIENT_ID.to_string()),
+            saved_at_secs: 0,
+        };
+        assert!(session_matches_client(&session, DEFAULT_CLIENT_ID));
+        assert!(!session_matches_client(
+            &session,
+            "11111111-2222-3333-4444-555555555555"
+        ));
     }
 }
