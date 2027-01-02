@@ -7,6 +7,16 @@ All notable changes to Menace are documented here.  The project follows
 
 ### Added
 
+- **Zero-config Microsoft sign-in.** `--online` no longer requires registering
+  your own Entra ID app: with no `--client-id` / `MENACE_CLIENT_ID` / config
+  entry it uses a built-in public client id (`menace_auth::DEFAULT_CLIENT_ID`,
+  Prism Launcher's published app id — a public identifier, not a secret), so a
+  fresh clone signs in via the device-code flow as-is. The legacy
+  `00000000402b5328` id does not work on the Azure endpoint (`AADSTS700016`,
+  verified live); the built-in was verified live too (device code issued,
+  token poll answers `authorization_pending`). Your own approved app still
+  overrides via flag/env/config, unknown-app errors now say so, and the
+  session file records which client id issued its refresh token.
 - **Spec-correct Click Container packet (1.20.1/763).** The packet now starts with
   the Container ID (`u8`) per the protocol spec — it was missing entirely, which
   shifted every following field and made the packet undecodable by the server
@@ -49,6 +59,12 @@ All notable changes to Menace are documented here.  The project follows
 
 ### Fixed
 
+- **First Microsoft sign-in could not be saved.** The device-code request
+  asked only for `XboxLive.signin`, so Microsoft issued no refresh token and
+  the first sign-in failed at session-saving despite succeeding. It now
+  requests `XboxLive.SignIn XboxLive.offline_access` (Prism Launcher's scope
+  string for the built-in app id), matching the refresh-token flow
+  `ensure_account` already implemented.
 - **Third-party servers rendered as an empty sky.** When the `Join Game`
   registry codec did not contain the joined dimension's type (Knight's
   ViaVersion translation renames it), the fallback guessed `min_y 0 /
