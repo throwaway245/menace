@@ -50,9 +50,9 @@ pub fn encryption_response(encrypted_secret: &[u8], encrypted_token: &[u8]) -> B
     finish(w, serverbound::login::ENCRYPTION_RESPONSE)
 }
 
-/// `Resource Pack` answer.  Result codes are the documented ones; menace
-/// always sends `DECLINED` right away (download the pack yourself in the real
-/// launcher if you want it).
+/// `Resource Pack` status answer.  Result codes are the documented ones
+/// (0 declined, 2 accepted, 3 loaded).  Menace normally sends nothing at
+/// all — see the pack-mode note in the bot crate.
 pub fn resource_pack_response(uuid: u128, result: i32) -> Built {
     let mut w = Writer::new();
     w.u128(uuid).varint(result);
@@ -116,6 +116,24 @@ pub fn keep_alive(id: i64) -> Built {
     let mut w = Writer::new();
     w.i64(id);
     finish(w, serverbound::play::KEEP_ALIVE)
+}
+
+/// `Player Input`: the seven movement keys as separate booleans
+/// (forward, backward, left, right, jump, sneak, sprint) — that is the
+/// 1.20.1 (763) wire format; the single-byte bitfield arrived in
+/// 1.21.4, and ViaVersion translates booleans -> bitfield for newer
+/// backends.  Sending the bitfield byte to a 763-format reader overruns
+/// the packet and ViaVersion kicks with a DecoderException (observed
+/// live).  `flags` here is our internal bit order (bit0 forward ...
+/// bit6 sprint), expanded to booleans.  Vanilla sends this whenever the
+/// key state changes; modern anticheats (Grim on 1.21 backends)
+/// simulate movement from exactly these bits.
+pub fn player_input(flags: i32) -> Built {
+    let mut w = Writer::new();
+    for bit in 0..7 {
+        w.bool(flags & (1 << bit) != 0);
+    }
+    finish(w, serverbound::play::PLAYER_INPUT)
 }
 
 pub fn pong(id: i32) -> Built {

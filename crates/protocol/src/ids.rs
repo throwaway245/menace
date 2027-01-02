@@ -89,7 +89,11 @@ pub mod serverbound {
         pub const PLAYER_ACTION: i32 = 0x1D;
         /// `Player Command`
         pub const PLAYER_COMMAND: i32 = 0x1E;
-        /// `Player Input`
+        /// `Player Input` — NOT in 1.20.1: the packet was added in
+        /// 1.21.2, so 0x1F in 763 is some other packet.  Sending this id
+        /// (bitfield or 7-boolean payload) makes ViaVersion kick us with
+        /// a DecoderException (verified live).  Entry kept only so the
+        /// numeric gap is visible; do not send.
         pub const PLAYER_INPUT: i32 = 0x1F;
         /// `Pong`
         pub const PONG: i32 = 0x20;

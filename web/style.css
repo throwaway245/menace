@@ -452,3 +452,60 @@ html, body {
   text-shadow: 1px 1px 0 #3f3f3f; pointer-events: none;
 }
 #container-hint { color: #5a5a5a; font: 11px monospace; margin-top: 8px; }
+
+/* held-item name (fades like vanilla's, above the hotbar) */
+#held-name {
+  min-height: 20px;
+  font: 700 17px/1.2 ui-monospace, Menlo, Consolas, monospace;
+  color: #fff;
+  text-shadow: 2px 2px 0 rgba(0,0,0,.55);
+  opacity: 0;
+  transition: opacity .45s ease-out;
+  pointer-events: none;
+  white-space: nowrap;
+}
+#held-name.show { opacity: 1; transition-duration: .05s; }
+
+/* player inventory screen (E) + stack carried on the cursor */
+#inventory {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  z-index: 16; pointer-events: auto;
+}
+#inventory[hidden] { display: none; }
+.inv-panel {
+  width: fit-content;
+  background: #c6c6c6; border: 3px solid; border-color: #ffffff #555 #555 #ffffff;
+  padding: 10px 12px; color: #3f3f3f;
+}
+.inv-head { margin-bottom: 8px; font: 11px monospace; }
+.inv-title { font: bold 14px monospace; }
+.inv-hint { display: block; color: #5a5a5a; margin-top: 2px; }
+.inv-top { display: flex; gap: 10px; align-items: flex-start; margin-bottom: 8px; }
+.inv-armor { display: grid; grid-template-columns: 40px; gap: 2px; }
+.inv-craft-area { display: flex; align-items: center; gap: 6px; margin-left: 6px; }
+.inv-craft-grid { display: grid; grid-template-columns: repeat(2, 40px); gap: 2px; }
+.inv-arrow { font-size: 20px; color: #555; }
+.inv-offhand-wrap { margin-left: 22px; text-align: center; font: 11px monospace; color: #5a5a5a; }
+.inv-main { display: grid; grid-template-columns: repeat(9, 40px); gap: 2px; margin-bottom: 8px; }
+.inv-hotbar-row { display: grid; grid-template-columns: repeat(9, 40px); gap: 2px; }
+.inv-slot {
+  position: relative; width: 40px; height: 40px;
+  background: #8b8b8b; border: 2px solid; border-color: #373737 #ffffff #ffffff #373737;
+  cursor: pointer;
+}
+.inv-slot:hover { background: #a8a8a8; }
+.inv-slot.selected { outline: 2px solid #fff; outline-offset: -2px; }
+.inv-slot canvas { position: absolute; left: 3px; top: 3px; width: 32px; height: 32px; image-rendering: pixelated; pointer-events: none; }
+.inv-slot .count {
+  position: absolute; right: 2px; bottom: 0; color: #fff; font: bold 13px monospace;
+  text-shadow: 1px 1px 0 #3f3f3f; pointer-events: none;
+}
+#cursor-stack {
+  position: fixed; left: 0; top: 0; width: 40px; height: 40px; z-index: 30;
+  pointer-events: none; filter: drop-shadow(2px 2px 2px rgba(0,0,0,.4));
+}
+#cursor-stack canvas { position: absolute; left: 3px; top: 3px; width: 32px; height: 32px; image-rendering: pixelated; }
+#cursor-stack .count {
+  position: absolute; right: 2px; bottom: 0; color: #fff; font: bold 13px monospace;
+  text-shadow: 1px 1px 0 #3f3f3f;
+}

@@ -206,6 +206,29 @@ pub fn encode_state(
                     })
                     .collect(),
             ),
+        )
+        .with(
+            // The full window-0 inventory (46 slots in server numbering),
+            // for the browser's inventory screen (E key).
+            "inventory",
+            Json::Array(
+                player
+                    .inventory
+                    .iter()
+                    .map(|s| {
+                        Json::obj()
+                            .with("id", s.item_id as i64)
+                            .with("count", s.count as i64)
+                    })
+                    .collect(),
+            ),
+        )
+        .with(
+            // What is on the mouse cursor while a screen is open.
+            "cursor",
+            Json::obj()
+                .with("id", player.cursor_stack.item_id as i64)
+                .with("count", player.cursor_stack.count as i64),
         );
 
     // The container the player currently has open, if any. The page does not
@@ -439,5 +462,20 @@ mod tests {
         let closed = encode_state(&PlayerState::default(), &[], &[], 32, 1, 0, true);
         let parsed = Json::parse(&closed).expect("valid json");
         assert!(parsed.path("player.container").is_none());
+    }
+
+    #[test]
+    fn state_json_includes_inventory_and_cursor() {
+        let mut player = PlayerState::default();
+        player.inventory[36] = ItemStack { item_id: 99, count: 12 };
+        player.inventory[45] = ItemStack { item_id: 7, count: 1 };
+        player.cursor_stack = ItemStack { item_id: 5, count: 3 };
+        let json = encode_state(&player, &[], &[], 32, 1, 0, true);
+        let parsed = Json::parse(&json).expect("valid json");
+        assert_eq!(parsed.path("player.inventory.36.id").and_then(|v| v.as_i64()), Some(99));
+        assert_eq!(parsed.path("player.inventory.36.count").and_then(|v| v.as_i64()), Some(12));
+        assert_eq!(parsed.path("player.inventory.45.id").and_then(|v| v.as_i64()), Some(7));
+        assert_eq!(parsed.path("player.cursor.id").and_then(|v| v.as_i64()), Some(5));
+        assert_eq!(parsed.path("player.cursor.count").and_then(|v| v.as_i64()), Some(3));
     }
 }

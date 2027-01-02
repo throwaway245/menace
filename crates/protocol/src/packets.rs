@@ -222,6 +222,38 @@ pub struct SpawnPlayer {
     pub pitch: f32,
 }
 
+/// One attribute entry from `Update Attributes`: the base value the
+/// server assigned and every modifier (uuid, amount, operation 0/1/2).
+#[derive(Clone, Debug)]
+pub struct AttributeUpdate {
+    pub key: String,
+    pub base: f64,
+    pub modifiers: Vec<(u128, f64, i32)>,
+}
+
+impl AttributeUpdate {
+    /// Vanilla effective value: base + flat adds, then base × percentage
+    /// adds, then each percentage-of-total multiply in order.
+    pub fn effective(&self) -> f64 {
+        let mut v = self.base;
+        let mut pct_add = 0.0;
+        for &(_, amount, op) in &self.modifiers {
+            match op {
+                0 => v += amount,
+                1 => pct_add += amount,
+                _ => {}
+            }
+        }
+        v += self.base * pct_add;
+        for &(_, amount, op) in &self.modifiers {
+            if op == 2 {
+                v *= 1.0 + amount;
+            }
+        }
+        v
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Packet {
     // ---- login
@@ -460,6 +492,8 @@ pub enum Packet {
         window_id: u8,
         state_id: i32,
         slots: Vec<(i32, i8)>,
+        /// The stack on the cursor after this update (`(0, 0)` = empty).
+        carried: (i32, i8),
     },
     OpenScreen {
         window_id: u8,
@@ -485,6 +519,10 @@ pub enum Packet {
     },
     BundleDelimiter,
     Acknowledgement(i32),
+    UpdateAttributes {
+        entity_id: i32,
+        attributes: Vec<AttributeUpdate>,
+    },
     Unknown {
         id: i32,
         data: Vec<u8>,
@@ -550,6 +588,7 @@ impl Packet {
             Packet::ServerData { .. } => "ServerData",
             Packet::BundleDelimiter => "BundleDelimiter",
             Packet::Acknowledgement(_) => "Acknowledgement",
+            Packet::UpdateAttributes { .. } => "UpdateAttributes",
             Packet::Unknown { .. } => "Unknown",
         }
     }
@@ -872,11 +911,12 @@ pub fn play_packet(id: i32, data: &[u8], section_count: usize) -> Result<Packet>
             for _ in 0..n.max(0) {
                 slots.push(read_slot(&mut r)?);
             }
-            let _carried = read_slot(&mut r)?;
+            let carried = read_slot(&mut r)?;
             Packet::WindowItems {
                 window_id,
                 state_id,
                 slots,
+                carried,
             }
         }
         clientbound::play::SET_CONTAINER_SLOT => {
@@ -1083,6 +1123,22 @@ pub fn play_packet(id: i32, data: &[u8], section_count: usize) -> Result<Packet>
                 volume,
                 pitch,
             }
+        }
+        clientbound::play::UPDATE_ATTRIBUTES => {
+            let entity_id = r.varint()?;
+            let count = r.varint()?;
+            let mut attributes = Vec::with_capacity(count.max(0) as usize);
+            for _ in 0..count {
+                let key = r.string()?;
+                let base = r.f64()?;
+                let mcount = r.varint()?;
+                let mut modifiers = Vec::with_capacity(mcount.max(0) as usize);
+                for _ in 0..mcount {
+                    modifiers.push((r.u128()?, r.f64()?, r.varint()?));
+                }
+                attributes.push(AttributeUpdate { key, base, modifiers });
+            }
+            Packet::UpdateAttributes { entity_id, attributes }
         }
         other => Packet::Unknown {
             id: other,

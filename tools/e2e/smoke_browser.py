@@ -49,6 +49,50 @@ def main() -> int:
         print(f"day screenshot -> {day_shot}")
 
         # WebGL sanity straight from the page's own context
+        # held-item extruded sprite: select a slot holding the torch
+        # (non-block in the fake world) and check the held label shows
+        held = page.evaluate("""() => {
+            selectSlot(1);
+            updateHotbar();
+            checkHeldName();
+            return {
+                heldLabel: document.getElementById('held-name').textContent,
+                heldVisible: document.getElementById('held-name').classList.contains('show'),
+                invLen: player.inventory.length,
+            };
+        }""")
+        print("held/inventory:", held)
+        page.wait_for_timeout(400)
+        held_shot = OUT.format(name="held")
+        page.screenshot(path=held_shot)
+        print(f"held-item screenshot -> {held_shot}")
+
+        # inventory screen (E): panel visible, slots painted
+        page.keyboard.press("KeyE")
+        page.wait_for_timeout(500)
+        inv_state = page.evaluate("""() => {
+            const slots = [...document.querySelectorAll('#inventory .inv-slot')];
+            const painted = slots.filter((el) => {
+                const c = el.querySelector('canvas');
+                if (!c) return false;
+                const d = c.getContext('2d').getImageData(0, 0, 32, 32).data;
+                for (let i = 3; i < d.length; i += 4) if (d[i] > 20) return true;
+                return false;
+            });
+            return {
+                open: !document.getElementById('inventory').hidden,
+                slots: slots.length,
+                painted: painted.length,
+                cursorHidden: document.getElementById('cursor-stack').hidden,
+            };
+        }""")
+        print("inventory:", inv_state)
+        inv_shot = OUT.format(name="inventory")
+        page.screenshot(path=inv_shot)
+        print(f"inventory screenshot -> {inv_shot}")
+        page.keyboard.press("KeyE")
+        page.wait_for_timeout(300)
+
         diag = page.evaluate("""() => ({
             meshes: meshes.size,
             tris: [...meshes.values()].reduce((n, m) => n
@@ -60,7 +104,8 @@ def main() -> int:
             atlas: !!atlasTexture,
             sky: { sun: !!skyTextures.sun, moon: !!skyTextures.moon,
                    clouds: !!skyTextures.clouds,
-                   sprite: !!skySpriteProgram, cloud: !!cloudProgram },
+                   sprite: !!skySpriteProgram, cloud: !!cloudProgram,
+                   stars: !!starProgram },
             glError: gl.getError(),
         })""")
         print("diagnostics:", diag)
@@ -71,6 +116,9 @@ def main() -> int:
         night_shot = OUT.format(name="night")
         page.screenshot(path=night_shot)
         print(f"night screenshot -> {night_shot}")
+        if held["heldLabel"].lower() != "torch":
+            print("FAIL: held item name not shown in HUD:", held)
+            return 1
 
         # underwater: dive into the pond and check the fog
         page.evaluate("""() => {
@@ -94,8 +142,12 @@ def main() -> int:
         print(f"FAIL: WebGL error {diag['glError']}")
         return 1
     if not all([diag["atlas"], diag["sky"]["sun"], diag["sky"]["moon"],
-                diag["sky"]["clouds"], diag["sky"]["sprite"], diag["sky"]["cloud"]]):
+                diag["sky"]["clouds"], diag["sky"]["sprite"], diag["sky"]["cloud"],
+                diag["sky"]["stars"]]):
         print("FAIL: atlas or sky extras missing", diag)
+        return 1
+    if not inv_state["open"] or inv_state["slots"] < 40 or inv_state["painted"] < 5:
+        print("FAIL: inventory screen broken", inv_state)
         return 1
     if diag["tris"] < 100:
         print("FAIL: world did not mesh", diag)

@@ -18,6 +18,10 @@ const CHUNK = 16;
 const SECTION_VOLUME = 4096;
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 const lerp = (a, b, t) => a + (b - a) * t;
+const smoothstepJs = (lo, hi, v) => {
+  const t = clamp((v - lo) / (hi - lo), 0, 1);
+  return t * t * (3 - 2 * t);
+};
 
 // ----------------------------------------------------------------- textures
 //
@@ -1711,18 +1715,11 @@ void main() {
   float sunSide = max(dot(normalize(vec3(dir.x, 0.0, dir.z)), normalize(vec3(uSun.x, 0.0, uSun.z))), 0.0);
   base = mix(base, vec3(0.95, 0.45, 0.22), twilight * pow(sunSide, 2.0) * 0.65);
 
-  // Stars come from a precomputed equirect texture (r = brightness,
-  // g = twinkle phase, a = mask) — far cheaper per pixel than hashing.
-  if (uNight > 0.55 && dir.y > 0.02) {
-    vec2 su = vec2(atan(dir.z, dir.x) * 0.15915494 + 0.5, acos(clamp(dir.y, -1.0, 1.0)) * 0.31830988);
-    vec4 s = texture(uStars, su);
-    if (s.a > 0.0) {
-      float twinkle = 0.78 + 0.22 * sin(uTime * (1.0 + s.g * 3.0) + s.g * 50.0);
-      float fade = smoothstep(0.04, 0.22, dir.y) * smoothstep(0.55, 0.9, uNight);
-      base += vec3(0.95, 0.97, 1.0) * s.r * s.a * twinkle * fade;
-    }
-  }
-
+  // Stars are drawn separately as quads on the celestial sphere (see the
+  // star program below): sampling an equirectangular texture per pixel
+  // smeared them into long streaks near the zenith and chunky squares
+  // near the horizon.  The gradient only needs the night factor for the
+  // twilight band.
   outColor = vec4(base, 1.0);
 }`;
 
@@ -1850,10 +1847,12 @@ const SKYSPRITE_FRAGMENT = `#version 300 es
 precision highp float;
 uniform sampler2D uTex;
 uniform vec4 uTile;
+uniform float uFade;
 in vec2 vUv;
 out vec4 outColor;
 void main() {
-  outColor = texture(uTex, uTile.xy + vUv * uTile.zw);
+  vec4 tex = texture(uTex, uTile.xy + vUv * uTile.zw);
+  outColor = vec4(tex.rgb * uFade, tex.a);
 }`;
 
 const CLOUD_VERTEX = `#version 300 es
@@ -1885,55 +1884,95 @@ void main() {
   vec4 tex = texture(uTex, vec2(vUv.x - uScroll, vUv.y));
   if (tex.a < 0.05) discard;
   float fog = clamp((vDist - uFogNear) / (uFogFar - uFogNear), 0.0, 1.0);
-  vec3 col = mix(vec3(0.30, 0.33, 0.44), vec3(1.0), uDay);
+  vec3 col = mix(vec3(0.15, 0.17, 0.25), vec3(1.0), uDay);
   outColor = vec4(mix(col, uFog, fog * fog), tex.a * 0.8);
 }`;
 
-const skyTextures = { sun: null, moon: null, clouds: null, stars: null };
+const skyTextures = { sun: null, moon: null, clouds: null };
 let skySpriteProgram = null;
 let cloudProgram = null;
 
-/// The night sky's star field as a 1024x512 equirectangular texture built
-/// once on a canvas (r = brightness, g = twinkle phase, a = dot mask).
-/// Sampling this per pixel is far cheaper than hashing in the shader.
-function makeStarTexture() {
-  const w = 1024, h = 512;
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  const img = ctx.createImageData(w, h);
+/// Stars as small quads on the celestial sphere, like vanilla's star
+/// buffer: ~1700 points distributed uniformly over the sphere, each a
+/// sphere-tangent quad at radius 100, rotated about the Z axis with the
+/// same angle that drives the sun/moon.  The old
+/// approach sampled a 1024x512 equirectangular texture per pixel, which
+/// stretched texels into long streaks near the zenith (all longitudes
+/// converge there) and blocky squares near the horizon.
+const STAR_VERTEX = `#version 300 es
+in vec3 aPos;
+in vec2 aInfo;
+uniform mat4 uViewProj;
+uniform vec3 uEye;
+uniform float uCos;
+uniform float uSin;
+out vec2 vInfo;
+out float vDirY;
+void main() {
+  vec3 p = aPos;
+  vec3 r = vec3(p.x * uCos - p.y * uSin, p.x * uSin + p.y * uCos, p.z);
+  vInfo = aInfo;
+  vDirY = normalize(r).y;
+  gl_Position = uViewProj * vec4(uEye + r, 1.0);
+}`;
+const STAR_FRAGMENT = `#version 300 es
+precision highp float;
+uniform float uTime;
+uniform float uNight;
+in vec2 vInfo;
+in float vDirY;
+out vec4 outColor;
+void main() {
+  float twinkle = 0.78 + 0.22 * sin(uTime * (1.2 + vInfo.y * 2.6) + vInfo.y * 43.0);
+  float fade = uNight * smoothstep(-0.06, 0.16, vDirY);
+  float a = vInfo.x * twinkle * fade;
+  if (a < 0.004) discard;
+  outColor = vec4(vec3(0.92, 0.96, 1.0) * a, 1.0);
+}`;
+let starProgram = null;
+let starVertexCount = 0;
+
+function buildStarBuffer() {
+  const count = 1700;
+  const radius = 100;
+  const verts = new Float32Array(count * 6 * 5);
   let seed = 0x5f3759df;
   const rand = () => {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
     return seed / 4294967296;
   };
-  for (let i = 0; i < 1700; i++) {
-    const x = Math.floor(rand() * w), y = Math.floor(rand() * h);
-    const r = rand();
-    const big = r > 0.97 ? 1 : r > 0.75 ? 2 : 1; // most stars are a single pixel
-    const bright = 0.5 + 0.5 * rand();
+  let o = 0;
+  for (let i = 0; i < count; i++) {
+    // uniform on the sphere: y uniform in [-1, 1], azimuth uniform
+    const y = rand() * 2 - 1;
+    const theta = rand() * Math.PI * 2;
+    const rr = Math.sqrt(Math.max(0, 1 - y * y));
+    const dir = [rr * Math.cos(theta), y, rr * Math.sin(theta)];
+    // tangent basis at dir
+    const arb = Math.abs(dir[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+    let t1 = cross3(dir, arb);
+    const tl = Math.hypot(...t1) || 1;
+    t1 = t1.map((v) => v / tl);
+    const t2 = cross3(dir, t1);
+    const size = rand() > 0.97 ? 0.55 : rand() > 0.8 ? 0.3 : 0.18;
+    const bright = 0.35 + 0.65 * rand() * rand();
     const phase = rand();
-    for (let dy = 0; dy < big; dy++) {
-      for (let dx = 0; dx < big; dx++) {
-        const o = (((y + dy) % h) * w + ((x + dx) % w)) * 4;
-        img.data[o] = Math.floor(bright * 255);
-        img.data[o + 1] = Math.floor(phase * 255);
-        img.data[o + 2] = 0;
-        img.data[o + 3] = 255;
-      }
+    const c = dir.map((v) => v * radius);
+    const corner = (a, b) => [
+      c[0] + (t1[0] * a + t2[0] * b) * size,
+      c[1] + (t1[1] * a + t2[1] * b) * size,
+      c[2] + (t1[2] * a + t2[2] * b) * size,
+    ];
+    const quad = [corner(-1, -1), corner(1, -1), corner(1, 1), corner(-1, -1), corner(1, 1), corner(-1, 1)];
+    for (const p of quad) {
+      verts[o++] = p[0]; verts[o++] = p[1]; verts[o++] = p[2];
+      verts[o++] = bright; verts[o++] = phase;
     }
   }
-  ctx.putImageData(img, 0, 0);
-  const tex = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  return tex;
+  starVertexCount = count * 6;
+  return verts;
 }
+
 let cloudVao = null;
 let cloudVbo = null;
 
@@ -1959,7 +1998,6 @@ function setupSkyExtras() {
   skyTextures.sun = loadSkyTexture('/assets/environment/sun.png', false);
   skyTextures.moon = loadSkyTexture('/assets/environment/moon_phases.png', false);
   skyTextures.clouds = loadSkyTexture('/assets/environment/clouds.png', true);
-  skyTextures.stars = makeStarTexture();
 
   skySpriteProgram = (() => {
     const program = gl.createProgram();
@@ -1987,6 +2025,7 @@ function setupSkyExtras() {
       uSize: gl.getUniformLocation(program, 'uSize'),
       uTex: gl.getUniformLocation(program, 'uTex'),
       uTile: gl.getUniformLocation(program, 'uTile'),
+      uFade: gl.getUniformLocation(program, 'uFade'),
     };
   })();
 
@@ -2017,6 +2056,38 @@ function setupSkyExtras() {
       uFog: gl.getUniformLocation(program, 'uFog'),
       uFogNear: gl.getUniformLocation(program, 'uFogNear'),
       uFogFar: gl.getUniformLocation(program, 'uFogFar'),
+    };
+  })();
+
+  starProgram = (() => {
+    const program = gl.createProgram();
+    gl.attachShader(program, compile(gl.VERTEX_SHADER, STAR_VERTEX));
+    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, STAR_FRAGMENT));
+    gl.bindAttribLocation(program, 0, 'aPos');
+    gl.bindAttribLocation(program, 1, 'aInfo');
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(program) || 'star link failed');
+    }
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, buildStarBuffer(), gl.STATIC_DRAW);
+    const stride = 5 * 4;
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, stride, 12);
+    gl.bindVertexArray(null);
+    return {
+      program, vao,
+      uViewProj: gl.getUniformLocation(program, 'uViewProj'),
+      uEye: gl.getUniformLocation(program, 'uEye'),
+      uCos: gl.getUniformLocation(program, 'uCos'),
+      uSin: gl.getUniformLocation(program, 'uSin'),
+      uTime: gl.getUniformLocation(program, 'uTime'),
+      uNight: gl.getUniformLocation(program, 'uNight'),
     };
   })();
 }
@@ -2297,6 +2368,8 @@ const player = {
   xpLevel: 0,
   entityId: null,
   hotbar: [],
+  inventory: [],     // full window-0 inventory (46 slots, server numbering)
+  cursorStack: { id: 0, count: 0 },
   container: null,
   entities: [],
   players: [],      // tab list: name, gamemode, latency, display
@@ -2306,6 +2379,7 @@ received: false,
 
 function onState(message) {
   const p = message.player;
+  const hadContainer = !!player.container;
   player.pos = { x: p.pos[0], y: p.pos[1], z: p.pos[2] };
   player.eye = { x: p.eye[0], y: p.eye[1], z: p.eye[2] };
   player.yaw = p.yaw;
@@ -2316,6 +2390,8 @@ function onState(message) {
   player.flying = p.flying;
   player.onGround = p.on_ground;
   player.hotbar = p.hotbar;
+  player.inventory = Array.isArray(p.inventory) ? p.inventory : [];
+  player.cursorStack = p.cursor && p.cursor.id ? p.cursor : { id: 0, count: 0 };
   player.container = p.container || null;
   player.entities = message.entities || [];
   player.players = message.players || [];
@@ -2353,6 +2429,15 @@ function onState(message) {
   }
   updateHotbar();
   updateContainerPanel();
+  updateInventoryPanel();
+  // A server container just opened: like vanilla, drop movement input
+  // and free the mouse so its slots can be clicked.
+  if (player.container && !hadContainer) {
+    if (inventoryOpen) setInventoryOpen(false);
+    keys.clear();
+    updateInput();
+    if (pointer.locked && document.exitPointerLock) document.exitPointerLock();
+  }
   updateStats();
   updateTablist();
   updateDebug();
@@ -2415,6 +2500,126 @@ function updateContainerPanel() {
   });
 }
 
+// ------------------------------------------------------------ inventory UI
+// The player inventory screen (E): the full window-0 inventory the bot
+// tracks — armor, crafting grid + result, main inventory, hotbar and
+// off-hand.  Clicks are real vanilla container clicks on window 0:
+// left = pick up / place, right = pick up half / place one, shift =
+// quick-move, 1-9 (hovering) = swap with hotbar, Q = throw out.
+const inventoryEl = document.getElementById('inventory');
+const cursorStackEl = document.getElementById('cursor-stack');
+let inventoryOpen = false;
+let hoveredInvSlot = null;
+const invSlotEls = new Map(); // server slot index -> element
+let mouseClient = { x: 0, y: 0 };
+
+function sendInvClick(slot, button, mode) {
+  net.send({ t: 'click', window_id: 0, slot, button, mode });
+}
+
+function makeInvSlot(serverSlot) {
+  const el = document.createElement('div');
+  el.className = 'inv-slot';
+  el.dataset.slot = serverSlot;
+  const canvas = document.createElement('canvas');
+  canvas.width = 32; canvas.height = 32;
+  const count = document.createElement('span');
+  count.className = 'count';
+  el.appendChild(canvas);
+  el.appendChild(count);
+  invSlotEls.set(serverSlot, el);
+  return el;
+}
+
+function buildInventory() {
+  if (!inventoryEl) return;
+  const put = (containerId, slots) => {
+    const box = document.getElementById(containerId);
+    if (!box) return;
+    for (const slot of slots) box.appendChild(makeInvSlot(slot));
+  };
+  put('inv-armor', [8, 7, 6, 5]);              // helmet, chest, legs, boots
+  put('inv-craft-grid', [1, 2, 3, 4]);
+  put('inv-result', [0]);
+  put('inv-offhand', [45]);
+  put('inv-main', Array.from({ length: 27 }, (_, i) => 9 + i));
+  put('inv-hotbar', Array.from({ length: 9 }, (_, i) => 36 + i));
+
+  inventoryEl.addEventListener('click', (event) => {
+    const el = event.target.closest('.inv-slot');
+    if (!el) return;
+    sendInvClick(Number(el.dataset.slot), 0, event.shiftKey ? 'quick_move' : 'pickup');
+  });
+  inventoryEl.addEventListener('contextmenu', (event) => {
+    const el = event.target.closest('.inv-slot');
+    if (!el) return;
+    event.preventDefault();
+    sendInvClick(Number(el.dataset.slot), 1, 'pickup');
+  });
+  inventoryEl.addEventListener('mouseover', (event) => {
+    const el = event.target.closest('.inv-slot');
+    hoveredInvSlot = el ? Number(el.dataset.slot) : null;
+  });
+}
+
+function updateInventoryPanel() {
+  if (inventoryEl && !inventoryEl.hidden) {
+    for (const [slot, el] of invSlotEls) {
+      const stack = player.inventory[slot];
+      const name = itemNameOf(stack ? stack.id : 0);
+      const canvas = el.querySelector('canvas');
+      if (canvas) drawItemIcon(canvas, name);
+      const count = el.querySelector('.count');
+      if (count) count.textContent = name && stack && stack.count > 1 ? stack.count : '';
+      el.title = name ? formatItemName(name) : '';
+      el.classList.toggle('selected', slot === 36 + heldSlot);
+    }
+  }
+  updateCursorStack();
+}
+
+/// The stack carried on the mouse cursor, following the pointer while a
+/// screen (inventory or server container) is open.
+function updateCursorStack() {
+  if (!cursorStackEl) return;
+  const show = (inventoryOpen || !!player.container)
+    && player.cursorStack && player.cursorStack.id > 0 && player.cursorStack.count > 0;
+  cursorStackEl.hidden = !show;
+  if (!show) return;
+  const canvas = cursorStackEl.querySelector('canvas');
+  if (canvas) drawItemIcon(canvas, itemNameOf(player.cursorStack.id));
+  const count = cursorStackEl.querySelector('.count');
+  if (count) count.textContent = player.cursorStack.count > 1 ? player.cursorStack.count : '';
+  cursorStackEl.style.transform = `translate(${mouseClient.x - 20}px, ${mouseClient.y - 20}px)`;
+}
+
+window.addEventListener('mousemove', (event) => {
+  mouseClient = { x: event.clientX, y: event.clientY };
+  if (cursorStackEl && !cursorStackEl.hidden) {
+    cursorStackEl.style.transform = `translate(${event.clientX - 20}px, ${event.clientY - 20}px)`;
+  }
+});
+
+function setInventoryOpen(open) {
+  if (!inventoryEl) return;
+  if (open && player.container) return; // a server screen is already open
+  inventoryOpen = open;
+  inventoryEl.hidden = !open;
+  if (open) {
+    if (pointer.locked && document.exitPointerLock) document.exitPointerLock();
+    keys.clear();
+    updateInput();
+    updateInventoryPanel();
+  } else {
+    hoveredInvSlot = null;
+    updateCursorStack();
+  }
+}
+
+function toggleInventory() {
+  setInventoryOpen(!inventoryOpen);
+}
+
 // --------------------------------------------------------------------- input
 const keys = new Set();
 const pointer = {
@@ -2461,8 +2666,12 @@ function showLockHint() {
 
 function applyLook(dx, dy) {
   view.localUntil = performance.now() + 400;
-  view.yaw -= dx * pointer.sensitivity;
-  view.pitch = clamp(view.pitch - dy * pointer.sensitivity, -89.9, 89.9);
+  // Vanilla mouse look: moving the mouse right turns right (yaw grows
+  // towards west when facing south — your right hand), moving it up
+  // looks up (pitch shrinks).  Both signs were inverted here, so the
+  // view turned opposite the mouse on both axes.
+  view.yaw += dx * pointer.sensitivity;
+  view.pitch = clamp(view.pitch + dy * pointer.sensitivity, -89.9, 89.9);
   view.yaw = ((view.yaw % 360) + 360) % 360;
   updateInput();
 }
@@ -2487,7 +2696,36 @@ window.addEventListener('keydown', (event) => {
     if (event.code === 'Escape') closeChat();
     return;
   }
+  // Inventory screen: movement keys are inert while it is open; E/Esc
+  // close it, 1-9 swaps the hovered slot with that hotbar slot, Q throws.
+  if (inventoryOpen) {
+    if (event.code === 'KeyE' || event.code === 'Escape') {
+      event.preventDefault();
+      setInventoryOpen(false);
+    } else if (event.code.startsWith('Digit')) {
+      const digit = Number(event.code.slice(5)) - 1;
+      if (digit >= 0 && digit < 9 && hoveredInvSlot !== null) {
+        sendInvClick(hoveredInvSlot, digit, 'swap');
+      }
+      event.preventDefault();
+    } else if (event.code === 'KeyQ') {
+      if (hoveredInvSlot !== null) sendInvClick(hoveredInvSlot, event.ctrlKey || event.metaKey ? 1 : 0, 'throw');
+      event.preventDefault();
+    }
+    return;
+  }
+  // Esc closes a server container (chest, game menu, ...) like vanilla.
+  if (event.code === 'Escape' && player.container) {
+    net.send({ t: 'close_container' });
+    return;
+  }
   if (event.code === 'KeyT') { event.preventDefault(); openChat(); return; }
+  if (event.code === 'KeyE') { event.preventDefault(); toggleInventory(); return; }
+  // Q drops the held item (Ctrl+Q the whole stack), like vanilla.
+  if (event.code === 'KeyQ') {
+    net.send({ t: 'drop', all: !!(event.ctrlKey || event.metaKey) });
+    return;
+  }
   if (event.code === 'KeyF') { net.send({ t: 'fly', enabled: !player.flying }); return; }
   if (event.code === 'KeyR') { net.send({ t: 'respawn' }); return; }
   // right-click in the air with the held item — opens server GUIs like
@@ -2514,7 +2752,7 @@ window.addEventListener('keyup', (event) => {
 });
 
 canvas.addEventListener('click', () => {
-  if (!pointer.locked && !topDown.on) requestLock();
+  if (!pointer.locked && !topDown.on && !inventoryOpen) requestLock();
 });
 document.getElementById('play').addEventListener('click', () => {
   requestLock();
@@ -2534,7 +2772,7 @@ window.addEventListener('mousemove', (event) => {
 
 // Without pointer lock the left button both digs and drags the view.
 canvas.addEventListener('pointerdown', (event) => {
-  if (topDown.on) return;
+  if (topDown.on || inventoryOpen || player.container) return;
   if (!pointer.locked && event.button === 0) pointer.dragging = true;
   if (!pointer.locked) requestLock();
 });
@@ -2545,21 +2783,28 @@ window.addEventListener('pointerup', () => {
 let mining = false;
 let placeTimer = 0;
 
+let placing = false;
+
 canvas.addEventListener('mousedown', (event) => {
+  // With a screen open (inventory or server container) clicks belong to
+  // the screen, not the world.
+  if (inventoryOpen || player.container) return;
   if (topDown.on) {
     if (event.button === 0) topDownClick(event);
     event.preventDefault();
     return;
   }
-  // Dig/place even when pointer lock is unavailable — otherwise the client is
-  // unusable inside an iframe, which is exactly where people try it first.
-  if (event.button === 0) { mining = true; doDig(); }
-  if (event.button === 2) { doPlace(); placeTimer = performance.now(); }
+  // Attack/dig/use even when pointer lock is unavailable — otherwise the
+  // client is unusable inside an iframe, which is exactly where people
+  // try it first.
+  if (event.button === 0) { mining = true; doLeft(); placeTimer = performance.now(); }
+  if (event.button === 2) { placing = true; doRight(); placeTimer = performance.now(); }
   if (!pointer.locked) requestLock();
   event.preventDefault();
 });
 window.addEventListener('mouseup', (event) => {
   if (event.button === 0) mining = false;
+  if (event.button === 2) placing = false;
 });
 canvas.addEventListener('contextmenu', (event) => event.preventDefault());
 canvas.addEventListener('wheel', (event) => {
@@ -2759,6 +3004,79 @@ function castRay(origin, dir, maxDistance = 6) {
 // Face ids match the Rust `Face` enum: 0 bottom, 1 top, 2 north, 3 south, 4 west, 5 east
 const FACE_OFFSET = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]];
 
+function blockHitDistance(hit) {
+  // Distance along the view ray to the hit block's entry face.
+  const origin = view.eye;
+  const dir = forwardVector(view.yaw, view.pitch);
+  const t = rayBoxEntry(origin, dir,
+    [hit.x, hit.y, hit.z], [hit.x + 1, hit.y + 1, hit.z + 1]);
+  return t === null ? Infinity : t;
+}
+
+/// Slab test: entry distance of a ray into an AABB, or null on a miss.
+function rayBoxEntry(origin, dir, min, max) {
+  let tmin = 0;
+  let tmax = Infinity;
+  for (let i = 0; i < 3; i++) {
+    if (Math.abs(dir[i]) < 1e-9) {
+      if (origin[i] < min[i] || origin[i] > max[i]) return null;
+    } else {
+      let t1 = (min[i] - origin[i]) / dir[i];
+      let t2 = (max[i] - origin[i]) / dir[i];
+      if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+      tmin = Math.max(tmin, t1);
+      tmax = Math.min(tmax, t2);
+      if (tmin > tmax) return null;
+    }
+  }
+  return tmin;
+}
+
+const ENTITY_HEIGHTS = [
+  [/spider|chicken|bat|bee|rabbit|turtle|silverfish|endermite/, 0.9],
+  [/slime|magma_cube/, 1.2],
+  [/enderman|warden/, 2.9],
+  [/iron_golem/, 2.7],
+  [/ghast/, 4.0],
+  [/wither/, 3.5],
+];
+function entityBoxHeight(kind) {
+  const k = String(kind || '').replace(/^minecraft:/, '').toLowerCase();
+  for (const [re, h] of ENTITY_HEIGHTS) if (re.test(k)) return h;
+  return 1.8;
+}
+
+/// The entity under the crosshair within `maxDist`, as {id, dist, kind},
+/// or null.  Generic AABB (0.8 wide, height by kind) — good enough for
+/// aiming at bodies; the server re-validates the hit.
+function pickEntityCrosshair(maxDist) {
+  const origin = [view.eye[0], view.eye[1], view.eye[2]];
+  const dir = forwardVector(view.yaw, view.pitch);
+  let best = null;
+  for (const entity of player.entities) {
+    if (player.entityId != null && entity.id === player.entityId) continue;
+    const k = String(entity.kind || '').replace(/^minecraft:/, '');
+    if (k === 'item' || k === 'experience_orb') continue;
+    const [x, y, z] = entity.pos;
+    const h = entityBoxHeight(k);
+    const half = 0.45;
+    const t = rayBoxEntry(origin, dir, [x - half, y, z - half], [x + half, y + h, z + half]);
+    if (t !== null && t <= maxDist && (!best || t < best.dist)) {
+      best = { id: entity.id, dist: t, kind: entity.kind };
+    }
+  }
+  return best;
+}
+
+function attackReach() {
+  return player.gamemode === 1 ? 5 : 3;
+}
+
+function doSwing(hand = 0) {
+  handSwingAt = performance.now();
+  net.send({ t: 'swing', hand });
+}
+
 function doDig() {
   const hit = targetBlock || raycast();
   if (!hit) return;
@@ -2773,10 +3091,97 @@ function doDig() {
   }
 }
 
-function doPlace() {
+/// Left click, vanilla priority: attack an entity under the crosshair,
+/// else dig the block aimed at, else just swing.
+function doLeft() {
+  const ent = pickEntityCrosshair(attackReach());
+  if (ent) {
+    handSwingAt = performance.now();
+    net.send({ t: 'attack', id: ent.id });
+    return;
+  }
+  if (targetBlock || raycast()) {
+    doDig();
+    return;
+  }
+  doSwing(0);
+}
+
+/// Hit position inside the aimed block, clamped to the face (0..1).
+function cursorOnFace(hit) {
+  const origin = view.eye;
+  const dir = forwardVector(view.yaw, view.pitch);
+  const off = FACE_OFFSET[hit.face];
+  const axis = off[0] !== 0 ? 0 : off[1] !== 0 ? 1 : 2;
+  const plane = hit[axis === 0 ? 'x' : axis === 1 ? 'y' : 'z'] + (off[axis] > 0 ? 1 : 0);
+  if (Math.abs(dir[axis]) < 1e-9) return [0.5, 0.5, 0.5];
+  const t = (plane - origin[axis]) / dir[axis];
+  const p = [origin[0] + dir[0] * t, origin[1] + dir[1] * t, origin[2] + dir[2] * t];
+  return [
+    clamp(p[0] - hit.x, 0, 1),
+    clamp(p[1] - hit.y, 0, 1),
+    clamp(p[2] - hit.z, 0, 1),
+  ];
+}
+
+const INTERACTABLE_BLOCK = /chest|barrel|furnace|crafting|lever|door|shulker|hopper|dispenser|dropper|smoker|anvil|enchanting|button|trapdoor|bed|fence_gate|bell|note_block|jukebox|cauldron|grindstone|loom|smithing|stonecutter|cartography|brewing_stand|lectern|composter|cake/;
+
+/// Items whose right-click action works in mid-air (eat, drink, shoot,
+/// throw, cast...).  Aiming one at a plain block uses it in the air
+/// instead of placing, like vanilla's fallback.
+const AIR_USE_ITEM = /(apple|bread|beef|porkchop|chicken|mutton|rabbit|venison|cod|salmon|tropical_fish|pufferfish|melon_slice|sweet_berries|glow_berries|carrot|potato|beetroot|cookie|pumpkin_pie|stew|soup|honey_bottle|potion|milk_bucket|bow|crossbow|fishing_rod|trident|shield|spyglass|compass|clock|snowball|egg|ender_pearl|firework_rocket|_boat$|minecart|chorus_fruit|dried_kelp|turtle_helmet|elytra|name_tag|lead|flint_and_steel|shears|bucket)/;
+
+function mainHandEmpty() {
+  const stack = player.hotbar[heldSlot];
+  return !stack || !stack.id || !stack.count;
+}
+function offHandStack() {
+  return Array.isArray(player.inventory) ? player.inventory[45] : null;
+}
+
+/// Right click, vanilla priority: interact with the entity under the
+/// crosshair, else use the item on the aimed block (place / activate),
+/// else use the item in the air.  Sneaking bypasses the entity interact
+/// so blocks can be used from behind a mob.  The off hand is used
+/// when the main hand is empty.
+function doRight() {
   const hit = targetBlock || raycast();
-  if (!hit) return;
-  net.send({ t: 'place', x: hit.x, y: hit.y, z: hit.z, face: hit.face });
+  const sneaking = keys.has('ShiftLeft') || keys.has('ShiftRight');
+  const hand = mainHandEmpty() && offHandStack() && offHandStack().id ? 1 : 0;
+
+  if (!sneaking) {
+    const ent = pickEntityCrosshair(attackReach());
+    if (ent && (!hit || ent.dist <= blockHitDistance(hit))) {
+      handSwingAt = performance.now();
+      net.send({ t: 'use_entity', id: ent.id, hand });
+      return;
+    }
+  }
+
+  if (hit) {
+    const heldName = currentHeldRawName();
+    const stateNm = stateName(hit.state);
+    const useInAirInstead = hand === 0
+      && heldName && AIR_USE_ITEM.test(heldName)
+      && !isBlockName(heldName)
+      && !INTERACTABLE_BLOCK.test(stateNm);
+    if (!useInAirInstead) {
+      handSwingAt = performance.now();
+      net.send({
+        t: 'place', x: hit.x, y: hit.y, z: hit.z, face: hit.face,
+        cursor: cursorOnFace(hit), hand: hand === 1 ? 1 : 0,
+      });
+      return;
+    }
+  }
+
+  // use in air
+  handSwingAt = performance.now();
+  net.send({ t: 'use', hand });
+}
+
+function doPlace() {
+  doRight();
 }
 
 // ----------------------------------------------------------------------- chat
@@ -2875,6 +3280,21 @@ function itemNameOf(id) {
   return id > 0 ? (itemIds[id] || '') : '';
 }
 
+/// "diamond_sword" -> "Diamond Sword" for HUD labels and tooltips.
+function formatItemName(name) {
+  if (!name) return '';
+  return name
+    .replace(/^minecraft:/, '')
+    .split('_')
+    .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : w))
+    .join(' ');
+}
+
+function currentHeldRawName() {
+  const stack = player.hotbar[heldSlot];
+  return slotNames[heldSlot] || itemNameOf(stack ? stack.id : 0);
+}
+
 /// Paint the icon for item `name` into a square canvas, pixel-crisp.
 function drawItemIcon(canvas, name) {
   const ctx = canvas.getContext('2d');
@@ -2953,6 +3373,30 @@ function buildHotbar() {
   }
 }
 
+// Held-item name above the hotbar, vanilla-style: shown when the held
+// slot or its item changes, then faded out after a couple of seconds.
+const heldNameEl = document.getElementById('held-name');
+let lastHeldLabelKey = null;
+let heldNameTimer = 0;
+function checkHeldName() {
+  if (!heldNameEl) return;
+  const raw = currentHeldRawName();
+  const label = raw && raw !== 'air' ? formatItemName(raw) : '';
+  const key = heldSlot + ':' + label;
+  if (key === lastHeldLabelKey) return;
+  lastHeldLabelKey = key;
+  if (!label) {
+    heldNameEl.textContent = '';
+    heldNameEl.classList.remove('show');
+    clearTimeout(heldNameTimer);
+    return;
+  }
+  heldNameEl.textContent = label;
+  heldNameEl.classList.add('show');
+  clearTimeout(heldNameTimer);
+  heldNameTimer = setTimeout(() => heldNameEl.classList.remove('show'), 2200);
+}
+
 function updateHotbar() {
   const selector = hotbarEl.querySelector('.selector');
   if (selector) selector.style.transform = `translateX(${heldSlot * HOTBAR_STEP - 4}px)`;
@@ -2966,6 +3410,7 @@ function updateHotbar() {
     drawItemIcon(icon, name);
     count.textContent = name && stack && stack.count > 1 ? stack.count : '';
   }
+  checkHeldName();
 }
 
 function selectSlot(slot) {
@@ -3197,7 +3642,7 @@ function frame(now) {
     if (!topDown.on && bobAmt > 0.01) {
       const sway = Math.sin(walkPhase) * 0.032 * bobAmt;
       const dip = -Math.abs(Math.cos(walkPhase)) * 0.045 * bobAmt;
-      const right = [Math.cos((view.yaw * Math.PI) / 180), 0, -Math.sin((view.yaw * Math.PI) / 180)];
+      const right = [-Math.cos((view.yaw * Math.PI) / 180), 0, -Math.sin((view.yaw * Math.PI) / 180)];
       view.eye[0] += right[0] * sway;
       view.eye[2] += right[2] * sway;
       view.eye[1] += dip;
@@ -3219,10 +3664,12 @@ function frame(now) {
   // --- what is under the crosshair (dig, place and the outline all use this)
   targetBlock = topDown.on ? null : raycast(6);
 
-  // --- continuous mining / placing while the button is held
-  if (mining && now - placeTimer > 220) {
+  // --- continuous mining / attacking / using while a button is held
+  // (vanilla repeats the use action every 4 ticks = 200 ms)
+  if ((mining || placing) && now - placeTimer > 220) {
     placeTimer = now;
-    doDig();
+    if (mining) doLeft();
+    else doRight();
   }
 
   try {
@@ -3253,7 +3700,14 @@ function computeDayNight() {
   const t = ((player.time || 0) % 24000 + 24000) % 24000;
   const ang = (t / 24000) * Math.PI * 2;
   const elevation = Math.sin(ang);
+  // Terrain/world lighting keeps a floor (moonlight) so nights are dark
+  // but readable...
   const day = clamp(0.5 + elevation * 1.2, 0.18, 1);
+  // ...while the *sky* goes properly dark: `night` reaches 1.0 at
+  // midnight and 0.0 in daytime.  (It used to be 1-day, capped at 0.82,
+  // so the night sky stayed washed-out grey-blue and the stars never
+  // fully came out.)
+  const night = 1 - smoothstepJs(-0.12, 0.3, elevation);
   // the sun rises in the east (+x) and sets in the west (−x)
   const uSun = norm3([Math.cos(ang), elevation, 0.12]);
   const uMoon = norm3([-Math.cos(ang), -elevation, -0.12]);
@@ -3267,7 +3721,7 @@ function computeDayNight() {
     0.39 + 0.59 * day,
     0.55 + 0.42 * day,
   ];
-  return { day, night: 1 - day, uSun, uMoon, fog, light };
+  return { day, night, ang, elevation, uSun, uMoon, fog, light };
 }
 
 function norm3(v) {
@@ -3386,10 +3840,14 @@ function draw() {
 
   if (skyProgram) {
     const f = forwardVector(view.yaw, view.pitch);
-    const right = [Math.cos((view.yaw * Math.PI) / 180), 0, -Math.sin((view.yaw * Math.PI) / 180)];
+    // Screen-right for yaw: forward is (-sin yaw, cos yaw) in (x, z), so
+    // right is (-cos yaw, -sin yaw) — facing south (yaw 0) right is west
+    // (-X).  This used to be the *left* vector, which mirrored the whole
+    // sky horizontally: the twilight glow sat opposite the sun sprite.
+    const right = [-Math.cos((view.yaw * Math.PI) / 180), 0, -Math.sin((view.yaw * Math.PI) / 180)];
     let up = cross3(right, f);
     const upLen = Math.hypot(...up) || 1;
-    up = up.map((v) => -v / upLen);
+    up = up.map((v) => v / upLen);
     gl.useProgram(skyProgram.program);
     gl.uniform3f(skyProgram.uRight, right[0], right[1], right[2]);
     gl.uniform3f(skyProgram.uUp, up[0], up[1], up[2]);
@@ -3400,11 +3858,6 @@ function draw() {
     gl.uniform1f(skyProgram.uAspect, width / height);
     gl.uniform1f(skyProgram.uNight, dn.night);
     gl.uniform1f(skyProgram.uTime, performance.now() / 1000);
-    if (skyTextures.stars) {
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, skyTextures.stars);
-      gl.uniform1i(skyProgram.uStars, 0);
-    }
     gl.depthMask(false);
     gl.disable(gl.DEPTH_TEST);
     gl.bindVertexArray(skyProgram.vao);
@@ -3440,13 +3893,47 @@ function draw() {
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     };
-    // vanilla sun: 30 units across at 100 out; moon a touch smaller
-    drawSprite(dn.uSun, skyTextures.sun, [0, 0, 1, 1], 30);
-    const dayIndex = Math.floor((player.worldAge ?? 0) / 24000);
-    const phase = ((dayIndex % 8) + 8) % 8;
-    drawSprite(dn.uMoon, skyTextures.moon, [(phase % 4) * 0.25, Math.floor(phase / 4) * 0.5, 0.25, 0.5], 20);
+    // uSize is the quad *half*-extent, so these are 30 / 20 units across
+    // at 100 out (the comment always said that; the old sizes drew discs
+    // twice as wide).  Each disc fades out as it crosses the horizon
+    // instead of glowing through the terrain on the far side.
+    const sunFade = smoothstepJs(-0.18, 0.03, dn.elevation);
+    const moonFade = smoothstepJs(-0.18, 0.03, -dn.elevation);
+    if (sunFade > 0.01) {
+      gl.uniform1f(skySpriteProgram.uFade, sunFade);
+      drawSprite(dn.uSun, skyTextures.sun, [0, 0, 1, 1], 15);
+    }
+    if (moonFade > 0.01) {
+      const dayIndex = Math.floor((player.worldAge ?? 0) / 24000);
+      const phase = ((dayIndex % 8) + 8) % 8;
+      gl.uniform1f(skySpriteProgram.uFade, moonFade);
+      drawSprite(dn.uMoon, skyTextures.moon, [(phase % 4) * 0.25, Math.floor(phase / 4) * 0.5, 0.25, 0.5], 10);
+    }
     gl.bindVertexArray(null);
     gl.disable(gl.BLEND);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+  }
+
+  // --- stars: quads on the celestial sphere, rotating with the sun angle
+  if (starProgram && dn.night > 0.02 && !inLava && !topDown.on) {
+    gl.useProgram(starProgram.program);
+    gl.uniformMatrix4fv(starProgram.uViewProj, false, viewProj);
+    gl.uniform3f(starProgram.uEye, eye[0], eye[1], eye[2]);
+    gl.uniform1f(starProgram.uCos, Math.cos(dn.ang));
+    gl.uniform1f(starProgram.uSin, Math.sin(dn.ang));
+    gl.uniform1f(starProgram.uTime, performance.now() / 1000);
+    gl.uniform1f(starProgram.uNight, dn.night);
+    gl.disable(gl.CULL_FACE);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);
+    gl.depthMask(false);
+    gl.disable(gl.DEPTH_TEST);
+    gl.bindVertexArray(starProgram.vao);
+    gl.drawArrays(gl.TRIANGLES, 0, starVertexCount);
+    gl.bindVertexArray(null);
+    gl.disable(gl.BLEND);
+    gl.enable(gl.CULL_FACE);
     gl.enable(gl.DEPTH_TEST);
     gl.depthMask(true);
   }
@@ -3739,7 +4226,10 @@ void main() {
   vec2 tile = vec2(slot - floor(slot / 32.0) * 32.0, floor(slot / 32.0)) * 16.0;
   vec2 uv = (tile + vec2(vUv.x * 15.0 + 0.5, (1.0 - vUv.y) * 15.0 + 0.5)) / 512.0;
   vec4 tex = texture(uAtlas, uv);
-  outColor = vec4(tex.rgb * vShade * uBright, 1.0);
+  // Item sprites are mostly transparent: discard instead of painting the
+  // transparent texels black (the old shader always wrote alpha 1).
+  if (tex.a < 0.08) discard;
+  outColor = vec4(tex.rgb * vShade * uBright, tex.a);
 }`;
 
 let handProgram = null;
@@ -3788,6 +4278,10 @@ function ensureHandProgram() {
 /// Check whether a name corresponds to an actual block in the world's block
 /// table (i.e. has real block textures). Items like swords, food, etc. are
 /// NOT blocks and should be drawn as 2D icons, not textured cubes.
+/// Block items vanilla holds as flat generated sprites (cross plants,
+/// torches, rails, vines...) rather than cubes.
+const SPRITE_BLOCK_ITEM = /(sapling|torch|poppy|dandelion|orchid|allium|bluet|tulip|daisy|cornflower|lily_of_the_valley|sunflower|lilac|rose_bush|peony|tall_grass|large_fern|fern|mushroom|sugar_cane|vine|kelp|seagrass|lily_pad|dead_bush|ladder|rail|wheat|cocoa|bamboo|nether_wart|chorus_flower|spore_blossom|glow_lichen|hanging_roots|sculk_vein|dripleaf|azalea|coral_fan|sea_pickle|tripwire_hook|lightning_rod|end_rod|pitcher_plant|torchflower)/;
+
 function isBlockName(name) {
   if (!name) return false;
   if (officialAtlas && officialAtlas.blocks[name]) return true;
@@ -3821,26 +4315,122 @@ function itemIconSlot(name) {
   return slot;
 }
 
-/// Procedural arm/hand texture — a skin-toned rectangle used for the
-/// first-person arm when the player holds nothing or a non-block item.
+/// Procedural arm texture: skin with a shirt-sleeve band at the far end
+/// (low v = the end that runs off the bottom-right corner of the screen).
 let armSlot = null;
 function getArmSlot() {
   if (armSlot !== null) return armSlot;
   const data = new Uint8ClampedArray(TEX_SIZE * TEX_SIZE * 4);
-  // Vanilla-style arm: mostly skin tone with slight shading
   const skin = [198, 154, 102];
-  const dark = [162, 116, 72];
+  const sleeve = [52, 95, 205];
   for (let y = 0; y < TEX_SIZE; y++) {
     for (let x = 0; x < TEX_SIZE; x++) {
       const o = (y * TEX_SIZE + x) * 4;
-      // Darken edges for a subtle 3D look
-      const edge = (x < 2 || x > 13 || y < 2 || y > 13) ? 0.78 : 1.0;
-      const c = edge < 1 ? dark : skin;
-      data[o] = c[0]; data[o+1] = c[1]; data[o+2] = c[2]; data[o+3] = 255;
+      // canvas top rows are sampled at v=1 (the wrist/hand end): skin
+      // there, sleeve at the bottom rows (the shoulder end).
+      let c = y < 11 ? skin : sleeve;
+      const edge = (x < 1 || x > 14 || y < 1 || y > 14) ? 0.82 : 1.0;
+      data[o] = c[0] * edge; data[o + 1] = c[1] * edge; data[o + 2] = c[2] * edge; data[o + 3] = 255;
     }
   }
   armSlot = textureSlotFromImage('__arm__', data);
   return armSlot;
+}
+
+// --- small 3x3 helpers for the hand pass (row-major matrices) -------------
+function mat3Mul(a, b) {
+  const o = new Array(9);
+  for (let r = 0; r < 3; r++) {
+    for (let c = 0; c < 3; c++) {
+      o[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c];
+    }
+  }
+  return o;
+}
+function matRotY(a) { const c = Math.cos(a), s = Math.sin(a); return [c, 0, s, 0, 1, 0, -s, 0, c]; }
+function matRotX(a) { const c = Math.cos(a), s = Math.sin(a); return [1, 0, 0, 0, c, -s, 0, s, c]; }
+function matRotZ(a) { const c = Math.cos(a), s = Math.sin(a); return [c, -s, 0, s, c, 0, 0, 0, 1]; }
+/// Rotation used for held things: R = Ry(yaw) * Rx(pitch) * Rz(roll).  The
+/// old hand transform dropped a component (x ignored pitch), shearing
+/// every face — one reason the hand/item looked distorted.
+function handRotation(yaw, pitch, roll) {
+  return mat3Mul(matRotY(yaw), mat3Mul(matRotX(pitch), matRotZ(roll)));
+}
+function applyMat3(m, x, y, z) {
+  return [
+    m[0] * x + m[1] * y + m[2] * z,
+    m[3] * x + m[4] * y + m[5] * z,
+    m[6] * x + m[7] * y + m[8] * z,
+  ];
+}
+
+/// Push one quad (4 local corners in ring order, matching uvs) through the
+/// hand transform: rotate, scale, and place at (cx, cy) in NDC, x scaled
+/// by `aspect` (h/w) so shapes stay square in pixels.  Local +z maps to
+/// nearer NDC z so the depth test sorts the faces of a box.
+function pushHandQuad(verts, pts, uvs, slot, shade, rot, cx, cy, unit, aspect) {
+  const order = [0, 1, 2, 0, 2, 3];
+  for (const i of order) {
+    const r = applyMat3(rot, pts[i][0], pts[i][1], pts[i][2]);
+    verts.push(
+      cx + r[0] * unit * aspect,
+      cy + r[1] * unit,
+      clamp(0.5 - r[2] * unit * 0.6, -0.9, 0.9),
+      uvs[i][0], uvs[i][1], slot, shade,
+    );
+  }
+}
+
+/// All six faces of a box centred on the origin (half-extents hx, hy, hz),
+/// each face sampling the full `slotForFace(faceIndex)` texture.
+function pushHandBox(verts, hx, hy, hz, slotForFace, rot, cx, cy, unit, aspect) {
+  for (let fi = 0; fi < 6; fi++) {
+    const f = FACES[fi];
+    const pts = f.v.map((c) => [
+      (c[0] * 2 - 1) * hx, (c[1] * 2 - 1) * hy, (c[2] * 2 - 1) * hz,
+    ]);
+    const uvs = f.v.map((c) => faceUv(f.axis, c));
+    pushHandQuad(verts, pts, uvs, slotForFace(fi), f.shade, rot, cx, cy, unit, aspect);
+  }
+}
+
+/// A generated item (sword, stick, food, ...) the way vanilla builds it:
+/// the 2D sprite extruded into a thin slab — front face with the sprite,
+/// back face mirrored, and four edge strips sampling the sprite's border
+/// texels.  Thickness ~1px of 16, like the real generated models.
+function pushHandSprite(verts, slot, rot, cx, cy, unit, aspect) {
+  const h = 1, t = 0.0625; // half-width, half-thickness (1px across 16)
+  // Only draw the face turned towards the viewer: the other one would
+  // ghost through this face's transparent texels (mirrored).
+  const facing = applyMat3(rot, 0, 0, 1)[2];
+  if (facing >= 0) {
+    // front (+z): ring CCW on screen, sprite upright
+    pushHandQuad(verts,
+      [[-h, -h, t], [h, -h, t], [h, h, t], [-h, h, t]],
+      [[0, 0], [1, 0], [1, 1], [0, 1]],
+      slot, 1.0, rot, cx, cy, unit, aspect);
+  } else {
+    // back (-z): reversed ring, u mirrored so it reads correctly from behind
+    pushHandQuad(verts,
+      [[h, -h, -t], [-h, -h, -t], [-h, h, -t], [h, h, -t]],
+      [[0, 0], [1, 0], [1, 1], [0, 1]],
+      slot, 0.75, rot, cx, cy, unit, aspect);
+  }
+  // edges: quads between front and back along each sprite border, sampling
+  // the border texels (u or v pinned to the edge)
+  const edges = [
+    // top (v=1)
+    [[-h, h, t], [h, h, t], [h, h, -t], [-h, h, -t]], [[0, 1], [1, 1], [1, 1], [0, 1]],
+    // bottom (v=0)
+    [[h, -h, t], [-h, -h, t], [-h, -h, -t], [h, -h, -t]], [[1, 0], [0, 0], [0, 0], [1, 0]],
+    // left (u=0)
+    [[-h, -h, t], [-h, h, t], [-h, h, -t], [-h, -h, -t]], [[0, 0], [0, 1], [0, 1], [0, 0]],
+    // right (u=1)
+    [[h, h, t], [h, -h, t], [h, -h, -t], [h, h, -t]], [[1, 1], [1, 0], [1, 0], [1, 1]],
+  ];
+  for (const [pts, uvs] of edges) {
+    pushHandQuad(verts, pts, uvs, slot, 0.55, rot, cx, cy, unit, aspect);
+  }
 }
 
 function drawHand(dn) {
@@ -3848,19 +4438,21 @@ function drawHand(dn) {
 
   const stack = player.hotbar[heldSlot];
   const name = slotNames[heldSlot] || itemNameOf(stack ? stack.id : 0);
-  const hasItem = name && name !== 'air' && stack && stack.count > 0;
+  const hasItem = !!(name && name !== 'air' && stack && stack.count > 0);
   const isBlock = hasItem && isBlockName(name);
+  const hasIcon = hasItem && !!itemAtlas && itemAtlas.tiles[name] !== undefined;
+  // Cross/plant/torch blocks are held as generated sprites in vanilla
+  // (their item model is just their block texture), not cubes.
+  const spriteBlock = isBlock && SPRITE_BLOCK_ITEM.test(name);
+  // Only an item we can actually draw replaces the hand (vanilla still
+  // shows the arm behind a held item, but an empty-handed arm floating
+  // *above* a held item is what looked broken).
+  const showItem = (isBlock && !spriteBlock) || hasIcon || spriteBlock;
 
   const now = performance.now();
-  const swing = clamp((now - handSwingAt) / 300, 0, 1);
-  const dip = Math.sin(swing * Math.PI);
+  const swing01 = clamp((now - handSwingAt) / 300, 0, 1);
+  const swing = Math.sin(swing01 * Math.PI); // 0 when idle (swing01 clamps to 1 -> sin(pi)=0... idle handSwingAt=-1e9 also clamps to 1)
   const aspect = canvas.height / canvas.width;
-  const yawR = -0.5 - dip * 0.8;
-  const pitchR = 0.35 - dip * 0.55;
-  const cy = Math.cos(yawR), sy = Math.sin(yawR);
-  const cp = Math.cos(pitchR), sp = Math.sin(pitchR);
-  const ox = 0.54 * aspect - dip * 0.12 + bobX;
-  const oy = -0.5 - dip * 0.42 + bobY;
 
   EYE_LIGHT.pos = [view.eye[0], view.eye[1], view.eye[2]];
   const lc = lightEnabled
@@ -3870,80 +4462,31 @@ function drawHand(dn) {
 
   const verts = [];
 
-  // --- draw the arm (always visible, like vanilla)
-  {
-    const armSize = 0.32;
-    const armOx = ox - 0.08;
-    const armOy = oy + 0.15;
-    const slot = getArmSlot();
-    // Only draw front face of the arm (a flat quad facing the camera)
-    // plus top and side for a boxy look
-    for (let fi = 0; fi < 6; fi++) {
-      const f = FACES[fi];
-      for (let k = 0; k < 6; k++) {
-        const c = f.v[QUAD_ORDER[k]];
-        const lx = c[0] * 2 - 1, ly = c[1] * 2 - 1, lz = c[2] * 2 - 1;
-        const rx = lx * cy + lz * sy;
-        const rz = -lx * sy + lz * cy;
-        const ry = ly * cp - rz * sp;
-        const u = faceUv(f.axis, c);
-        verts.push(
-          armOx + rx * armSize * aspect * 0.7,
-          armOy + ry * armSize,
-          0.5,
-          u[0], u[1], slot, f.shade * 0.95,
-        );
-      }
-    }
-  }
-
-  // --- draw the held item on top of the arm
-  if (hasItem) {
-    if (isBlock) {
-      // Block item: draw the full textured cube (original behaviour)
-      const size = 0.5;
-      for (let fi = 0; fi < 6; fi++) {
-        const f = FACES[fi];
-        const slot = fi === 0 ? textureSlotFor(name, 'top') : fi === 1 ? textureSlotFor(name, 'bottom') : textureSlotFor(name, 'side');
-        for (let k = 0; k < 6; k++) {
-          const c = f.v[QUAD_ORDER[k]];
-          const lx = c[0] * 2 - 1, ly = c[1] * 2 - 1, lz = c[2] * 2 - 1;
-          const rx = lx * cy + lz * sy;
-          const rz = -lx * sy + lz * cy;
-          const ry = ly * cp - rz * sp;
-          const u = faceUv(f.axis, c);
-          verts.push(
-            ox + rx * size * aspect,
-            oy + ry * size,
-            0.5,
-            u[0], u[1], slot, f.shade,
-          );
-        }
-      }
+  if (showItem) {
+    // Held item, bottom-right, sized like vanilla's first-person item
+    // (~1/6 of screen height, not half of it).
+    const rot = handRotation(-0.55 - swing * 0.85, 0.45 - swing * 0.6, 0.1);
+    const cx = 0.62 * aspect - swing * 0.1 * aspect + bobX;
+    const cy = -0.64 - swing * 0.16 + bobY;
+    if (isBlock && !spriteBlock) {
+      pushHandBox(verts, 1, 1, 1,
+        (fi) => fi === 0 ? textureSlotFor(name, 'top') : fi === 1 ? textureSlotFor(name, 'bottom') : textureSlotFor(name, 'side'),
+        rot, cx, cy, 0.175, aspect);
     } else {
-      // Non-block item: draw the 2D icon as a flat quad facing the camera
-      const iconSlot = itemIconSlot(name);
-      if (iconSlot) {
-        const iconSize = 0.35;
-        const ix = ox, iy = oy - 0.05;
-        // A quad facing the camera (z = 0.5 plane)
-        const hw = iconSize * aspect * 0.5;
-        const hh = iconSize * 0.5;
-        // Two triangles for the quad: bl, br, tr, bl, tr, tl
-        const corners = [
-          [ix - hw, iy - hh], [ix + hw, iy - hh],
-          [ix + hw, iy + hh], [ix - hw, iy + hh],
-        ];
-        const uvs = [[0, 1], [1, 1], [1, 0], [0, 0]];
-        const idx = [0, 1, 2, 0, 2, 3];
-        for (const i of idx) {
-          verts.push(
-            corners[i][0], corners[i][1], 0.5,
-            uvs[i][0], uvs[i][1], iconSlot, 1.0,
-          );
-        }
-      }
+      const slot = hasIcon ? itemIconSlot(name) : textureSlotFor(name, 'side');
+      pushHandSprite(verts, slot, rot, cx, cy, 0.19, aspect);
     }
+  } else {
+    // Empty hand: the forearm entering from the bottom-right corner,
+    // wrist ending where a held item would sit.  Long axis is local Y,
+    // rolled so it runs diagonally off-screen.
+    const rot = handRotation(-0.5 - swing * 0.7, 0.35 - swing * 0.5, 0.6);
+    const cx = 0.82 * aspect - swing * 0.12 * aspect + bobX;
+    const cy = -0.82 - swing * 0.18 + bobY;
+    const slot = getArmSlot();
+    pushHandBox(verts, 0.3, 1, 0.3, () => slot, rot, cx, cy, 0.36, aspect);
+    // scale the shades a touch down for the arm box faces
+    for (let i = 6; i < verts.length; i += 7) verts[i] *= 0.95;
   }
 
   gl.clear(gl.DEPTH_BUFFER_BIT);
@@ -3952,11 +4495,16 @@ function drawHand(dn) {
   gl.bindTexture(gl.TEXTURE_2D, atlasTexture);
   gl.uniform1i(handProgram.uAtlas, 0);
   gl.uniform1f(handProgram.uBright, bright);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.disable(gl.CULL_FACE);
   gl.bindVertexArray(handProgram.vao);
   gl.bindBuffer(gl.ARRAY_BUFFER, handProgram.vbo);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.DYNAMIC_DRAW);
   gl.drawArrays(gl.TRIANGLES, 0, verts.length / 7);
   gl.bindVertexArray(null);
+  gl.enable(gl.CULL_FACE);
+  gl.disable(gl.BLEND);
 }
 
 /// The block the crosshair is on, cached once per frame (dig/place reuse it).
@@ -4615,6 +5163,7 @@ function drawEntities(program, viewProj, eye, dn) {
 
 buildPalette();
 buildHotbar();
+buildInventory();
 updateHotbar();
 loadOfficialAtlas();
 loadItemAtlas();

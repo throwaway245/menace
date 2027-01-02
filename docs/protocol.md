@@ -87,6 +87,15 @@ Serverbound: `0x00` Confirm Teleportation, `0x04` Chat Command, `0x05` Chat Mess
 `0x13`–`0x16` movement, `0x1D` Player Action, `0x1E` Player Command, `0x1F` Player Input,
 `0x20` Pong, `0x28` Set Held Item, `0x2F` Swing Arm, `0x31` Use Item On, `0x32` Use Item.
 
+> **Knight/Grim movement notes (live-verified):** there is no Player Input
+> packet in 1.20.1 (it arrived in 1.21.2) — sending anything at `0x1F`
+> makes ViaVersion kick with a DecoderException. Grim on the 1.21.11
+> backend only movement-checks rotation-bearing packets (POSROT whose yaw
+> changed, and POSROT streams right after teleport confirms); POS-only
+> claims are trusted. Our sender therefore emits POS-only while moving,
+> ROT for yaw changes while stationary, and no post-teleport announce
+> packet. See `crates/bot/src/bot.rs` tick path.
+
 ### Player Info Update (0x3A)
 
 This is the one packet whose layout is easy to get *nearly* right. It opens with a bitmask of
@@ -177,9 +186,11 @@ check the section count; the server's block data is authoritative.
 * `Synchronize Player Position` (0x3C) is authoritative and must be confirmed with
   `Confirm Teleportation` (0x00) carrying its teleport id, or the server re-sends it forever.
 * The client has to run the same physics the server does, otherwise it gets `moved wrongly`
-  corrections: gravity 0.08/tick, drag 0.98 vertical / 0.91 horizontal, walk 0.1,
-  sprint 0.13, sneak 0.03, fly 0.22, jump 0.42, hitbox 0.6×1.8, eye 1.62 (1.27 sneaking),
-  20 ticks per second.
+  corrections: gravity 0.08/tick, drag 0.98 vertical, terminal speeds walk 0.2158,
+  sprint 0.2806, sneak 0.0655 blocks/tick, fly 0.22, jump 0.42, step-up 0.6 (a full
+  block takes a jump — auto-stepping it is what the server rubber-bands),
+  hitbox 0.6×1.8, eye 1.62 (1.27 sneaking), 20 ticks per second, and a movement
+  packet every tick like vanilla's `sendPosition` (smallest sufficient variant).
 * **Flight is a server-side permission, not a client choice.** Being in creative does not mean
   flying: the server sends `Player Abilities` (clientbound `0x34`) with the flying/allow-flying
   bits, and the client toggles flight by sending `Player Abilities` back (serverbound `0x1C`,

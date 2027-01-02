@@ -7,6 +7,20 @@ All notable changes to Menace are documented here.  The project follows
 
 ### Added
 
+- **Playable first-person browser client:** the held item's name now shows
+  above the hotbar (vanilla-style fade) whenever the held slot/item changes;
+  `E` opens the player inventory screen (armor, crafting, main, hotbar,
+  off-hand) with pick-up/place, half-stack right-clicks, shift-click
+  quick-move, 1–9 hotbar swaps and `Q` throw, driven by real window-0
+  container clicks (the bot now tracks the cursor stack and the window-0
+  revision id); `Q` outside a screen drops the held item.  Left click in
+  first person attacks the entity under the crosshair (else digs, else
+  swings), right click interacts with entities and uses the held item on
+  blocks — at the exact hit position — or in the air (food, bows, compass
+  menus), with off-hand fallback and repeat-while-held.  New gateway
+  commands: `swing`, `drop`, `close_container`, and `place` accepts a
+  `cursor` hit position; `PlaceBlock` gained a cursor too
+  (`Bot::place_block_with_cursor`).
 - **Spec-correct Click Container packet (1.20.1/763).** The packet now starts with
   the Container ID (`u8`) per the protocol spec — it was missing entirely, which
   shifted every following field and made the packet undecodable by the server
@@ -48,6 +62,35 @@ All notable changes to Menace are documented here.  The project follows
   token-body parsing.
 
 ### Fixed
+
+- **Constant teleport-back (rubber-banding) while walking.** Several physics
+  mismatches made every claimed position disagree with the server's own
+  movement simulation: the client auto-stepped onto full blocks and wall
+  tops (its step-up tried heights up to 1.0 with no support check; vanilla
+  steps at most 0.6), terminal walk/sprint speeds were a third of vanilla's
+  (attribute values fed through a double friction model), and the strafe
+  sign was mirrored (D strafed screen-left).  Step-up now only climbs
+  supported surfaces ≤0.6, speeds are the real terminal values
+  (0.2158/0.2806/0.0655 blocks/tick), strafe follows the documented
+  right-positive convention, a movement packet is sent every tick like
+  vanilla's `sendPosition`, and teleport corrections recompute `on_ground`
+  at the new position instead of echoing the stale flag.  The web client's
+  mouse look was inverted on both axes and is fixed to match.
+- **Sky/stars rendering.** The sky shader sampled an equirectangular star
+  texture (streaky squares at the zenith, blocks at the horizon) with a
+  mirrored right vector (twilight glow opposite the sun), the night factor
+  never reached full night, and the sun/moon discs were drawn twice their
+  intended size and glowed through terrain below the horizon.  Stars are
+  now sphere-tangent quads rotated with the celestial angle (like vanilla),
+  the right vector/up are correct, night reaches 1.0, and the discs are
+  half-size with horizon fade-out.
+- **First-person hand/item rendering.** The arm was an oversized cube
+  floating mid-screen above the held item, the rotation dropped a component
+  (shearing faces), and non-block items were flat quads with transparent
+  texels painted black.  The arm now only renders empty-handed (a forearm
+  in from the bottom-right corner), blocks are properly rotated cubes at
+  vanilla scale, and items are extruded sprites — front/back faces plus
+  edge strips — like vanilla's generated item models, with alpha discard.
 
 - **Third-party servers rendered as an empty sky.** When the `Join Game`
   registry codec did not contain the joined dimension's type (Knight's

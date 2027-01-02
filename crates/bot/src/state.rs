@@ -163,7 +163,22 @@ pub struct PlayerState {
     pub flying: bool,
     pub sprinting: bool,
     pub sneaking: bool,
+    /// Effective `generic.movement_speed` attribute from the server
+    /// (default 0.1).  Custom cores change this per-player; physics must
+    /// scale its terminal speeds to match or the server's movement
+    /// simulation disagrees with every claimed position.
+    pub movement_speed: f64,
+    /// Effective `generic.flying_speed` attribute (default 0.05).
+    pub flying_speed: f64,
     pub hotbar: [ItemStack; 9],
+    /// The stack carried on the mouse cursor (slot −1 in `Set Container
+    /// Slot` / the carried item of `Set Container Content`).  A browser
+    /// inventory screen needs this to show the item it just picked up.
+    pub cursor_stack: ItemStack,
+    /// Latest server revision (`state_id`) of the player-inventory window
+    /// (0).  `Click Container` must echo it (for window 0 as well as for
+    /// opened containers) or the server just resyncs and drops the click.
+    pub inventory_state_id: i32,
     /// The full player inventory (window 0) in the server's slot numbering —
     /// armor, crafting grid, main inventory, hotbar and off-hand.  `hotbar`
     /// mirrors slots 36–44 for convenience.
@@ -220,7 +235,11 @@ impl Default for PlayerState {
             flying: false,
             sprinting: false,
             sneaking: false,
+            movement_speed: 0.1,
+            flying_speed: 0.05,
             hotbar: [ItemStack::default(); 9],
+            cursor_stack: ItemStack::default(),
+            inventory_state_id: 0,
             inventory: vec![ItemStack::default(); PLAYER_INVENTORY_SLOTS],
             container: None,
             view_distance: 8,

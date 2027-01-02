@@ -195,12 +195,23 @@ def state_json(t: float) -> str:
         {"id": 101, "kind": "minecraft:pig", "pos": [5.5, height(5, 14) + 1.0, 14.5],
          "yaw": 210.0, "pitch": 0.0, "health": 10.0},
     ]
+    # real 1.20.1 registry ids (the browser resolves them via items.json):
+    # grass_block=14, torch=269, oak_log=110, glass=166, flint_and_steel=758
     hotbar = [
-        {"id": GRASS, "count": 64}, {"id": TORCH, "count": 16},
-        {"id": LOG, "count": 32}, {"id": GLASS, "count": 12},
+        {"id": 14, "count": 64}, {"id": 269, "count": 16},
+        {"id": 110, "count": 32}, {"id": 166, "count": 12},
         {"id": 0, "count": 0}, {"id": 0, "count": 0}, {"id": 0, "count": 0},
         {"id": 0, "count": 0}, {"id": 0, "count": 0},
     ]
+    # full window-0 inventory the way the real gateway sends it:
+    # slot 0 = crafting result, 1-4 grid, 5-8 armor, 9-35 main, 36-44 hotbar,
+    # 45 off-hand.  Second hotbar slot holds a non-block item so the UI and
+    # the held-item rendering can be exercised offline.
+    inventory = [{"id": 0, "count": 0} for _ in range(46)]
+    for i, stack in enumerate(hotbar):
+        inventory[36 + i] = stack
+    inventory[10] = {"id": 758, "count": 1}   # flint_and_steel in the main grid
+    cursor_stack = {"id": 0, "count": 0}
     return json.dumps({
         "t": "state", "tick": int(t * 20), "ping": 12, "connected": True,
         "player": {
@@ -212,6 +223,8 @@ def state_json(t: float) -> str:
             "time": 6000, "world_age": 3, "digging": None,
             "task": "", "task_detail": "", "notice": "", "notice_seq": 0,
             "hotbar": hotbar,
+            "inventory": inventory,
+            "cursor": cursor_stack,
         },
         "entities": entities,
         "players": [],

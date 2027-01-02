@@ -15,9 +15,16 @@ use crate::state::{Input, PlayerState, Vec3};
 pub const GRAVITY: f64 = 0.08;
 pub const DRAG: f64 = 0.98;
 pub const JUMP_VELOCITY: f64 = 0.42;
-pub const WALK_SPEED: f64 = 0.1;
-pub const SPRINT_SPEED: f64 = 0.13;
-pub const SNEAK_SPEED: f64 = 0.03;
+/// Terminal horizontal speeds in blocks/tick (vanilla: 4.32 m/s walking,
+/// 5.61 m/s sprinting, 1.31 m/s sneaking at 20 ticks/s).  These are *not*
+/// the 0.1/0.13 movement-speed attributes: the lerp towards the wanted
+/// velocity below settles on the wanted value, so the constant has to be
+/// the speed the player actually moves at.  (With the attribute values
+/// here the player used to crawl at ~1.6 m/s and the server's own movement
+/// simulation disagreed with the claimed positions.)
+pub const WALK_SPEED: f64 = 0.2158;
+pub const SPRINT_SPEED: f64 = 0.2806;
+pub const SNEAK_SPEED: f64 = 0.0655;
 pub const FLY_SPEED: f64 = 0.22;
 pub const SWIM_DRAG: f64 = 0.8;
 
@@ -65,22 +72,41 @@ pub fn tick(world: &World, state: &mut PlayerState, input: &Input) -> bool {
         strafe /= mag;
     }
 
-    let speed = if state.flying {
-        FLY_SPEED
-    } else if input.sneak {
-        SNEAK_SPEED
-    } else if input.sprint {
-        SPRINT_SPEED
+    // Terminal speeds scale with the server-granted movement-speed
+    // attribute (0.1 = vanilla walk 0.2158 blocks/tick; sprint is a
+    // further x1.3 in vanilla's own formula, baked into the constants).
+    let attr_scale = if state.movement_speed > 0.0 && state.movement_speed.is_finite() {
+        state.movement_speed / 0.1
     } else {
-        WALK_SPEED
+        1.0
+    };
+    let fly_scale = if state.flying_speed > 0.0 && state.flying_speed.is_finite() {
+        state.flying_speed / 0.05
+    } else {
+        1.0
+    };
+    let speed = if state.flying {
+        FLY_SPEED * fly_scale
+    } else if input.sneak {
+        SNEAK_SPEED * attr_scale
+    } else if input.sprint {
+        SPRINT_SPEED * attr_scale
+    } else {
+        WALK_SPEED * attr_scale
     };
     let speed = speed * if in_water { 0.5 } else { 1.0 };
 
     let yaw_rad = (state.yaw as f64).to_radians();
     let (sin, cos) = (yaw_rad.sin(), yaw_rad.cos());
-    // vanilla: x += strafe*cos - forward*sin ; z += forward*cos + strafe*sin
-    let want_x = (strafe * cos - forward * sin) * speed;
-    let want_z = (forward * cos + strafe * sin) * speed;
+    // `Input::strafe` is positive to the *right* (D key).  The look
+    // direction at yaw is (-sin, cos) in (x, z), so the right-hand
+    // direction is (-cos, -sin): facing south (yaw 0, +Z) the right hand
+    // points west (-X).  Vanilla's `moveRelative` formula uses a
+    // left-positive impulse, which is why this is easy to get backwards —
+    // the sign here used to be mirrored, so D strafed screen-left and the
+    // server saw the player drift away from where the camera pointed.
+    let want_x = (-forward * sin - strafe * cos) * speed;
+    let want_z = (forward * cos - strafe * sin) * speed;
 
     if state.flying {
         state.velocity.x = want_x;
@@ -102,22 +128,19 @@ pub fn tick(world: &World, state: &mut PlayerState, input: &Input) -> bool {
         state.velocity.x += (want_x - state.velocity.x) * control;
         state.velocity.z += (want_z - state.velocity.z) * control;
 
-        if in_water {
-            state.velocity.y += if input.jump { 0.04 } else { -0.02 };
-            state.velocity.y *= 0.9;
-            state.velocity.x *= 0.95;
-            state.velocity.z *= 0.95;
-        } else {
-            if input.jump && state.on_ground {
-                state.velocity.y = JUMP_VELOCITY;
-                state.on_ground = false;
-                if input.sprint {
-                    state.velocity.x += -sin * 0.2;
-                    state.velocity.z += cos * 0.2;
-                }
+        // A jump sets the vertical velocity *now*, and this tick's move
+        // below uses it whole — vanilla applies gravity after integrating.
+        // Applying gravity pre-move (the old order) shaved the first
+        // 0.42-block step off the arc, capping the jump at ~0.83 blocks:
+        // enough to look like a jump, never enough to land on a full
+        // block (vanilla reaches ~1.25).
+        if !in_water && input.jump && state.on_ground {
+            state.velocity.y = JUMP_VELOCITY;
+            state.on_ground = false;
+            if input.sprint {
+                state.velocity.x += -sin * 0.2;
+                state.velocity.z += cos * 0.2;
             }
-            state.velocity.y -= GRAVITY;
-            state.velocity.y *= DRAG;
         }
     }
 
@@ -126,12 +149,23 @@ pub fn tick(world: &World, state: &mut PlayerState, input: &Input) -> bool {
     move_y(world, state, state.velocity.y);
     move_horizontal(world, state, state.velocity.x, state.velocity.z);
 
+    // Gravity and drag update the velocity for the *next* tick's move
+    // (see the jump note above).  Landing already zeroed the velocity.
     if !state.flying {
-        if state.on_ground {
-            state.velocity.x *= 0.6;
-            state.velocity.z *= 0.6;
+        if in_water {
+            state.velocity.y += if input.jump { 0.04 } else { -0.02 };
+            state.velocity.y *= 0.9;
+            state.velocity.x *= 0.95;
+            state.velocity.z *= 0.95;
+        } else if !state.on_ground {
+            state.velocity.y = (state.velocity.y - GRAVITY) * DRAG;
         }
     }
+
+    // No extra ground friction after the move: the lerp towards `want`
+    // already decays the velocity when input stops, and multiplying by
+    // 0.6 again after every grounded tick (the old code) capped the
+    // terminal speed at ~37% of the wanted value.
 
     state.tick += 1;
 
@@ -282,12 +316,55 @@ fn sweep(world: &World, start: Vec3, amount: f64, is_x: bool) -> Vec3 {
     pos
 }
 
-/// Find the first height (0.5 slab, then 1.0 block) at the intended
-/// footprint where the player fits.
-fn try_step_up(world: &World, _state: &PlayerState, intended: Vec3) -> Option<Vec3> {
-    for height in [0.5, 1.0] {
-        let candidate = Vec3::new(intended.x, intended.y + height, intended.z);
-        if !collides(world, candidate) {
+/// Vanilla's `maxUpStep` is 0.6 blocks: the server will step the player
+/// onto a slab (0.5), snow layer or carpet, but *not* onto a full block —
+/// that takes a jump.  The old code also tried a 1.0 step and accepted it
+/// whenever the raised box was collision-free, which happily popped the
+/// player onto the top of any one-block rise (or the edge of a two-block
+/// wall) in mid-air.  The server's own move, with its 0.6 step, stopped
+/// before the wall, so it answered every such tick with a
+/// `Synchronize Player Position` correction — the constant
+/// teleported-back rubber-banding.  Now: only surfaces at most 0.6 above
+/// the feet, only where the raised box both fits and has support below.
+fn try_step_up(world: &World, state: &PlayerState, intended: Vec3) -> Option<Vec3> {
+    let half = PLAYER_WIDTH / 2.0;
+    let (min_x, max_x) = (intended.x - half, intended.x + half);
+    let (min_z, max_z) = (intended.z - half, intended.z + half);
+    let feet_y = state.position.y;
+
+    // Candidate step heights are the tops of the collision boxes the
+    // intended footprint overlaps, within step range above the feet.
+    let mut heights: Vec<f64> = Vec::new();
+    let x0 = min_x.floor() as i32;
+    let x1 = (max_x - 1e-7).floor() as i32;
+    let z0 = min_z.floor() as i32;
+    let z1 = (max_z - 1e-7).floor() as i32;
+    let y0 = feet_y.floor() as i32;
+    let y1 = (feet_y + MAX_UP_STEP).floor() as i32;
+    for bx in x0..=x1 {
+        for bz in z0..=z1 {
+            for by in y0..=y1 {
+                let Some(boxes) = world.collision_boxes(bx, by, bz) else {
+                    continue;
+                };
+                for b in boxes {
+                    // the box must actually overlap the footprint in XZ
+                    if (b[3] as f64) <= min_x || (b[0] as f64) >= max_x || (b[5] as f64) <= min_z || (b[2] as f64) >= max_z {
+                        continue;
+                    }
+                    let step = b[4] as f64 - feet_y;
+                    if step > 1e-9 && step <= MAX_UP_STEP + 1e-9 {
+                        heights.push(step);
+                    }
+                }
+            }
+        }
+    }
+    heights.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    heights.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    for height in heights {
+        let candidate = Vec3::new(intended.x, feet_y + height, intended.z);
+        if !collides(world, candidate) && collides_below(world, candidate) {
             return Some(candidate);
         }
     }
@@ -393,10 +470,12 @@ mod tests {
     }
 
     #[test]
-    fn walks_up_single_blocks() {
+    fn single_blocks_are_not_auto_stepped() {
+        // Vanilla's maxUpStep is 0.6: a full block needs a jump.  Auto-
+        // stepping it (the old behaviour) is exactly what the server
+        // corrected every tick, rubber-banding the player.
         let mut world = flat_world(64);
         let stone = BlockTable::get().state_id("stone").unwrap();
-        // a 1-high block a couple of tiles ahead, as a doorstep would be
         world.set_block(8, 65, 12, stone);
         let mut state = PlayerState::default();
         state.position = Vec3::new(8.0, 65.0, 8.0);
@@ -411,18 +490,130 @@ mod tests {
             tick(&world, &mut state, &input);
             max_y = max_y.max(state.position.y);
         }
-        // The player walks over the doorstep (z passes 12) and climbs it (y
-        // rises above the floor level) — the wall is not a wall here.
         assert!(
-            state.position.z > 12.6,
-            "did not walk onto/past the block: z = {}",
+            state.position.z < 11.75,
+            "walked into/through the block without jumping: z = {}",
             state.position.z
         );
         assert!(
-            max_y > 65.6,
-            "did not step up onto the block: max y = {}",
-            max_y
+            (max_y - 65.0).abs() < 0.05,
+            "rose onto the block without jumping: max_y = {max_y}"
         );
+    }
+
+    #[test]
+    fn jumping_climbs_a_single_block() {
+        let mut world = flat_world(64);
+        let stone = BlockTable::get().state_id("stone").unwrap();
+        world.set_block(8, 65, 12, stone);
+        let mut state = PlayerState::default();
+        state.position = Vec3::new(8.0, 65.0, 8.0);
+        state.on_ground = true;
+        let input = Input {
+            forward: 1.0,
+            yaw: Some(0.0),
+            jump: true,
+            ..Default::default()
+        };
+        let mut max_y = 0.0f64;
+        for _ in 0..120 {
+            tick(&world, &mut state, &input);
+            max_y = max_y.max(state.position.y);
+        }
+        assert!(
+            state.position.z > 12.6,
+            "did not jump onto/past the block: z = {}",
+            state.position.z
+        );
+        assert!(max_y > 65.6, "did not climb the block: max y = {max_y}");
+    }
+
+    #[test]
+    fn slabs_are_auto_stepped() {
+        // 0.5-high surfaces are within vanilla's 0.6 step height.
+        let mut world = flat_world(64);
+        // `state_id` returns the *first* state of a name, which for slabs
+        // is a top (upside-down) one; probe for a bottom slab instead.
+        let table = BlockTable::get();
+        let slab = (0..table.len() as u32)
+            .map(|id| id as u16)
+            .find(|&id| {
+                table.name(id) == "oak_slab" && !table.state(id).is_top_half()
+            })
+            .expect("a bottom oak_slab state");
+        world.set_block(8, 65, 12, slab);
+        let boxes = world.collision_boxes(8, 65, 12).expect("slab collision");
+        assert_eq!(boxes[0][4], 65.5, "expected a bottom slab");
+        let mut state = PlayerState::default();
+        state.position = Vec3::new(8.0, 65.0, 8.0);
+        state.on_ground = true;
+        let input = Input {
+            forward: 1.0,
+            yaw: Some(0.0),
+            ..Default::default()
+        };
+        let mut max_y = 0.0f64;
+        for _ in 0..80 {
+            tick(&world, &mut state, &input);
+            max_y = max_y.max(state.position.y);
+        }
+        assert!(
+            state.position.z > 12.6,
+            "did not walk over the slab: z = {}",
+            state.position.z
+        );
+        assert!(
+            max_y > 65.3,
+            "did not step up onto the slab: max y = {max_y}"
+        );
+    }
+
+    #[test]
+    fn strafe_right_is_screen_right() {
+        // Facing south (yaw 0, +Z), the right hand points west (-X):
+        // strafe +1 (D) must decrease x, strafe -1 (A) increase it.
+        let world = flat_world(64);
+        for (strafe, expect_decrease) in [(1.0f32, true), (-1.0f32, false)] {
+            let mut state = PlayerState::default();
+            state.position = Vec3::new(8.0, 65.0, 8.0);
+            state.on_ground = true;
+            let input = Input {
+                strafe,
+                yaw: Some(0.0),
+                ..Default::default()
+            };
+            for _ in 0..20 {
+                tick(&world, &mut state, &input);
+            }
+            if expect_decrease {
+                assert!(state.position.x < 7.0, "D moved east, x = {}", state.position.x);
+            } else {
+                assert!(state.position.x > 9.0, "A moved west, x = {}", state.position.x);
+            }
+            assert!((state.position.z - 8.0).abs() < 0.5, "drifted in z: {}", state.position.z);
+        }
+    }
+
+    #[test]
+    fn terminal_speeds_match_vanilla() {
+        // 40 ticks (2 s) of walking should cover ~4.3 blocks, sprinting
+        // ~5.6, sneaking ~1.3 — not the old crawl at a third of that.
+        let world = flat_world(64);
+        let distance = |input: Input| {
+            let mut state = PlayerState::default();
+            state.position = Vec3::new(8.0, 65.0, 8.0);
+            state.on_ground = true;
+            for _ in 0..40 {
+                tick(&world, &mut state, &input);
+            }
+            (state.position.z - 8.0).abs()
+        };
+        let walk = distance(Input { forward: 1.0, yaw: Some(0.0), ..Default::default() });
+        let sprint = distance(Input { forward: 1.0, sprint: true, yaw: Some(0.0), ..Default::default() });
+        let sneak = distance(Input { forward: 1.0, sneak: true, yaw: Some(0.0), ..Default::default() });
+        assert!(walk > 3.5 && walk < 9.5, "walk distance {walk}");
+        assert!(sprint > walk * 1.15, "sprint {sprint} not faster than walk {walk}");
+        assert!(sneak > 1.0 && sneak < walk * 0.6, "sneak distance {speak}", speak = sneak);
     }
 
     #[test]
