@@ -432,8 +432,27 @@ function loadOfficialAtlas() {
     .finally(() => {
       officialReady = true;
       if (pendingBlockTable) {
-        decodeBlockTable(pendingBlockTable);
+        const table = pendingBlockTable;
         pendingBlockTable = null;
+        try {
+          decodeBlockTable(table);
+        } catch (e) {
+          // A failed decode must not wedge the client: retry with the
+          // procedural textures, and if that also fails leave
+          // `blocks.ready` false so the frame loop waits instead of
+          // meshing against null state tables.
+          console.error('block table decode failed; retrying without the official atlas', e);
+          officialAtlas = null;
+          textureSlotCache.clear();
+          officialSlots.clear();
+          atlasSlots = 0;
+          try {
+            decodeBlockTable(table);
+          } catch (e2) {
+            console.error('block table decode failed', e2);
+            blocks.ready = false;
+          }
+        }
       }
     });
 }
@@ -1387,6 +1406,10 @@ function faceCorners(f, x, y, z, box) {
 /// Meshing is the hottest path in the client: it reads the precomputed state
 /// tables, uses numeric chunk keys and allocates nothing per block.
 function meshChunk(cx, cz) {
+  // Chunks can arrive before the block table (the table waits for the
+  // official atlas).  Meshing then would dereference the null state
+  // tables; the caller keeps the chunk queued until the table is ready.
+  if (!blocks.ready || !STATE.shape) return null;
   const chunk = world.chunks.get(chunkKey(cx, cz));
   if (!chunk) return null;
   if (lightEnabled) computeLight(cx, cz);
@@ -2244,12 +2267,57 @@ const net = {
   status: 'idle',
   hello: null,
   lastState: null,
+  reconnectTimer: null,
+  reconnectDelay: 1000,
+  unloading: false,
   send(message) {
     if (this.socket && this.socket.readyState === WebSocket.OPEN) {
       this.socket.send(JSON.stringify(message));
     }
   },
 };
+
+/// Retry the gateway connection with a short backoff instead of leaving a
+/// dead page that only a manual reload can revive.  The gateway treats
+/// every (re)connect as a full sync (hello + block table + world + chat
+/// backlog), so reconnecting is safe at any time.
+function scheduleReconnect() {
+  if (net.unloading || net.reconnectTimer !== null) return;
+  const delay = net.reconnectDelay;
+  net.reconnectDelay = Math.min(net.reconnectDelay * 2, 5000);
+  setStatus(`disconnected from the gateway — reconnecting in ${Math.max(1, Math.round(delay / 1000))}s…`);
+  net.reconnectTimer = setTimeout(() => {
+    net.reconnectTimer = null;
+    connect();
+  }, delay);
+}
+
+/// Drop everything that belongs to the previous connection.  Called on
+/// `hello`, which the gateway sends first on every full sync: chunks the
+/// bot no longer has, stale meshes and the old chat scrollback would
+/// otherwise survive a reconnect and show a world that is not there.
+function resetWorldForSync() {
+  for (const mesh of meshes.values()) destroyMesh(mesh);
+  meshes.clear();
+  world.chunks.clear();
+  world.meshQueue.length = 0;
+  world.queued.clear();
+  deferredMeshes.clear();
+  if (deferredMeshTimer !== null) {
+    clearTimeout(deferredMeshTimer);
+    deferredMeshTimer = null;
+  }
+  lastSortChunk = null;
+  lightCache.clear();
+  lightCacheBytes = 0;
+  entityAnim.clear();
+  entityVertCache.clear();
+  entityLightCache.clear();
+  chatLog.innerHTML = '';
+  chatLines = 0;
+  player.received = false;
+  view.smoothPlayer = null;
+}
 
 function connect() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -2259,7 +2327,8 @@ function connect() {
   try {
     socket = new WebSocket(url);
   } catch (e) {
-    showError('cannot reach the gateway: ' + e.message);
+    console.error('cannot reach the gateway', e);
+    scheduleReconnect();
     return;
   }
   socket.binaryType = 'arraybuffer';
@@ -2283,27 +2352,20 @@ function connect() {
   };
 
   socket.onclose = () => {
+    if (net.socket !== socket) return; // a stale socket from an older attempt
+    net.socket = null;
     net.status = 'closed';
-    setStatus('disconnected from the gateway');
-    if (net.hello) {
-      showError(
-        'Connection lost. The bot may have been kicked or logged out.\n' +
-        'Check the bot terminal for details.\n' +
-        'Refresh this page to reconnect if the bot is still running.'
-      );
+    const wasLive = !!net.hello;
+    net.hello = null;
+    if (wasLive) {
+      addChat({ text: 'connection to the gateway lost — reconnecting…', overlay: true, server: true });
     }
+    scheduleReconnect();
   };
 
   socket.onerror = () => {
-    setStatus('websocket error');
-    if (!net.hello) {
-      showError(
-        'Could not connect to the gateway.\n\n' +
-        'Make sure the bot is running:\n' +
-        '  cargo run -p menace -- --server <host:port>\n\n' +
-        'Then open the URL printed by the bot.'
-      );
-    }
+    if (net.socket !== socket) return;
+    setStatus('websocket error — will retry');
   };
 }
 
@@ -2335,6 +2397,9 @@ function handleJson(message) {
   switch (message.t) {
     case 'hello':
       net.hello = message;
+      net.reconnectDelay = 1000;
+      if (errorEl) errorEl.hidden = true;
+      resetWorldForSync();
       world.minY = message.min_y;
       world.height = message.height;
       setStatus(`in ${message.server} as ${message.username}`);
@@ -3573,6 +3638,11 @@ let resAdjustAt = 0;
 let renderScalePinned = false;
 
 function frame(now) {
+  // Schedule the next frame first: an exception anywhere below (bad chunk,
+  // table not decoded yet, GL hiccup) must never kill the render loop —
+  // that was the reload bug where the page froze on a blank sky while the
+  // socket stayed usable for sending chat.
+  requestAnimationFrame(frame);
   const dt = Math.min(0.05, (now - lastFrame) / 1000);
   lastFrame = now;
   frames += 1;
@@ -3608,7 +3678,7 @@ function frame(now) {
     : Math.min(12, Math.max(3, frameAvgMs * 0.35));
   const budgetEnd = performance.now() + meshBudget;
   const meshT0 = performance.now();
-  while (!window.__noMesh && world.meshQueue.length && performance.now() < budgetEnd) {
+  while (!window.__noMesh && blocks.ready && world.meshQueue.length && performance.now() < budgetEnd) {
     const k = world.meshQueue.shift();
     world.queued.delete(k);
     const cx = Math.round(k / 33554432);
@@ -3686,8 +3756,6 @@ function frame(now) {
     lastInputAt = now;
     if (pointer.locked || keys.size) updateInput();
   }
-
-  requestAnimationFrame(frame);
 }
 
 let lastInputAt = 0;
@@ -3755,6 +3823,7 @@ function skyExposure(x, y, z) {
 }
 
 function entityLightAt(x, y, z) {
+  if (!STATE.glow) return [15, 0];
   const sky = skyExposure(x, y, z);
   let blk = 0;
   const bx = Math.floor(x), by = Math.floor(y), bz = Math.floor(z);
@@ -4420,13 +4489,13 @@ function pushHandSprite(verts, slot, rot, cx, cy, unit, aspect) {
   // the border texels (u or v pinned to the edge)
   const edges = [
     // top (v=1)
-    [[-h, h, t], [h, h, t], [h, h, -t], [-h, h, -t]], [[0, 1], [1, 1], [1, 1], [0, 1]],
+    [[[-h, h, t], [h, h, t], [h, h, -t], [-h, h, -t]], [[0, 1], [1, 1], [1, 1], [0, 1]]],
     // bottom (v=0)
-    [[h, -h, t], [-h, -h, t], [-h, -h, -t], [h, -h, -t]], [[1, 0], [0, 0], [0, 0], [1, 0]],
+    [[[h, -h, t], [-h, -h, t], [-h, -h, -t], [h, -h, -t]], [[1, 0], [0, 0], [0, 0], [1, 0]]],
     // left (u=0)
-    [[-h, -h, t], [-h, h, t], [-h, h, -t], [-h, -h, -t]], [[0, 0], [0, 1], [0, 1], [0, 0]],
+    [[[-h, -h, t], [-h, h, t], [-h, h, -t], [-h, -h, -t]], [[0, 0], [0, 1], [0, 1], [0, 0]]],
     // right (u=1)
-    [[h, h, t], [h, -h, t], [h, -h, -t], [h, h, -t]], [[1, 1], [1, 0], [1, 0], [1, 1]],
+    [[[h, h, t], [h, -h, t], [h, -h, -t], [h, h, -t]], [[1, 1], [1, 0], [1, 0], [1, 1]]],
   ];
   for (const [pts, uvs] of edges) {
     pushHandQuad(verts, pts, uvs, slot, 0.55, rot, cx, cy, unit, aspect);
@@ -5171,5 +5240,7 @@ setupSkyExtras();
 connect();
 requestAnimationFrame(frame);
 window.addEventListener('beforeunload', () => {
+  net.unloading = true;
+  if (net.reconnectTimer !== null) clearTimeout(net.reconnectTimer);
   if (net.socket) net.socket.close();
 });

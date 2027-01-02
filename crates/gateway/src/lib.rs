@@ -75,6 +75,10 @@ const PUMP_INTERVAL: Duration = Duration::from_millis(20);
 const STATE_INTERVAL: Duration = Duration::from_millis(40);
 /// Upper bound on entities sent to a browser per snapshot.
 const ENTITY_LIMIT: usize = 64;
+/// How much recent chat a freshly (re)connected browser is replayed.  The
+/// browser only displays the last few lines, but a small backlog makes a
+/// page reload land in an already-live conversation instead of silence.
+const CHAT_BACKLOG_LIMIT: usize = 100;
 
 #[derive(Clone, Debug)]
 pub enum Outgoing {
@@ -87,6 +91,11 @@ struct Client {
     id: u64,
     tx: Sender<Outgoing>,
     needs_full_sync: bool,
+    /// Next chat sequence this client still needs.  `None` until the
+    /// full-sync pass has replayed the backlog and positioned the cursor;
+    /// per-client cursors (instead of one global one) are what let a
+    /// reloaded page catch up without duplicating lines for everyone else.
+    chat_seq: Option<u64>,
 }
 
 pub struct Gateway {
@@ -388,6 +397,7 @@ fn spawn_client(
         id,
         tx,
         needs_full_sync: true,
+        chat_seq: None,
     });
 
     // ---- writer thread: the only place that touches the socket for writes
@@ -408,6 +418,12 @@ fn spawn_client(
                         break;
                     }
                 }
+                // Wake the reader side: dropping only this clone would
+                // leave the socket open (the reader still holds it), so a
+                // dead writer could otherwise leave a half-registered
+                // client whose outgoing chat still works but which never
+                // receives another frame.
+                let _ = write_socket.stream().shutdown(std::net::Shutdown::Both);
             })
             .ok()
     };
@@ -432,6 +448,9 @@ fn spawn_client(
         let mut list = clients.lock().unwrap();
         list.retain(|c| c.id != id);
     }
+    // Interrupt a writer blocked in send_* on a peer that stopped reading,
+    // so the join below cannot hang the per-client thread forever.
+    let _ = socket.stream().shutdown(std::net::Shutdown::Both);
     if let Some(writer) = writer {
         let _ = writer.join();
     }
@@ -645,7 +664,6 @@ fn ptrace(code: u64) {
 fn pump_loop(bot: Arc<Bot>, clients: Arc<Mutex<Vec<Client>>>, shutdown: Arc<AtomicBool>) {
     let block_table = proto::encode_block_table();
     let mut last_state = Instant::now() - STATE_INTERVAL;
-    let mut last_chat_seq = 0u64;
 
     while !shutdown.load(Ordering::SeqCst) {
         let start = Instant::now();
@@ -687,15 +705,44 @@ fn pump_loop(bot: Arc<Bot>, clients: Arc<Mutex<Vec<Client>>>, shutdown: Arc<Atom
             drop(world);
             ptrace(4);
 
-            let list = clients.lock().unwrap();
+            // Chat backlog for the newcomer(s): replay the tail of the log
+            // and park each new client's cursor just past it, so lines
+            // that arrived while no page was open are not lost and lines
+            // already in the backlog are not sent twice.
+            let (chat_backlog, next_chat_seq) = {
+                let log = bot.shared().chat.read().unwrap();
+                let skip = log.len().saturating_sub(CHAT_BACKLOG_LIMIT);
+                let backlog: Vec<Outgoing> = log
+                    .iter()
+                    .skip(skip)
+                    .map(|entry| {
+                        Outgoing::Text(proto::encode_chat(
+                            entry.seq,
+                            &entry.plain,
+                            &entry.raw_json,
+                            entry.sender_name.as_deref(),
+                            entry.overlay,
+                        ))
+                    })
+                    .collect();
+                let next = log.back().map(|entry| entry.seq + 1).unwrap_or(0);
+                (backlog, next)
+            };
+
+            let mut list = clients.lock().unwrap();
             ptrace(5);
-            for client in list.iter().filter(|c| needs_full.contains(&c.id)) {
+            for client in list.iter_mut().filter(|c| needs_full.contains(&c.id)) {
                 let _ = client.tx.send(Outgoing::Text(hello.clone()));
                 let _ = client.tx.send(Outgoing::Binary(block_table.clone()));
                 for payload in &payloads {
                     let _ = client.tx.send(Outgoing::Binary(payload.clone()));
                 }
+                for message in &chat_backlog {
+                    let _ = client.tx.send(message.clone());
+                }
+                client.chat_seq = Some(next_chat_seq);
             }
+            drop(list);
         }
 
         // --- world deltas
@@ -734,32 +781,43 @@ fn pump_loop(bot: Arc<Bot>, clients: Arc<Mutex<Vec<Client>>>, shutdown: Arc<Atom
             }
         }
 
-        // --- chat
-        let chats: Vec<Outgoing> = {
+        // --- chat (per-client cursors: a client whose cursor is not
+        // positioned yet is still in its full-sync pass and gets the
+        // backlog from there, never a duplicate stream from here)
+        let chat_entries: Vec<(u64, Outgoing)> = {
             ptrace(10);
             let log = bot.shared().chat.read().unwrap();
             ptrace(11);
-            let mut messages = Vec::new();
-            let since = last_chat_seq;
-            for entry in log.iter().filter(|entry| entry.seq >= since) {
-                last_chat_seq = entry.seq + 1;
-                messages.push(Outgoing::Text(proto::encode_chat(
-                    entry.seq,
-                    &entry.plain,
-                    &entry.raw_json,
-                    entry.sender_name.as_deref(),
-                    entry.overlay,
-                )));
-            }
-            messages
+            log.iter()
+                .map(|entry| {
+                    (
+                        entry.seq,
+                        Outgoing::Text(proto::encode_chat(
+                            entry.seq,
+                            &entry.plain,
+                            &entry.raw_json,
+                            entry.sender_name.as_deref(),
+                            entry.overlay,
+                        )),
+                    )
+                })
+                .collect()
         };
-        if !chats.is_empty() {
-            let list = clients.lock().unwrap();
-            for client in list.iter() {
-                for message in &chats {
-                    let _ = client.tx.send(message.clone());
+        if !chat_entries.is_empty() {
+            let mut list = clients.lock().unwrap();
+            for client in list.iter_mut() {
+                if let Some(cursor) = client.chat_seq {
+                    let mut next = cursor;
+                    for (seq, message) in &chat_entries {
+                        if *seq >= cursor {
+                            let _ = client.tx.send(message.clone());
+                            next = *seq + 1;
+                        }
+                    }
+                    client.chat_seq = Some(next);
                 }
             }
+            drop(list);
         }
 
         // --- player + entity snapshot (nothing to encode without clients,

@@ -51,6 +51,10 @@ impl WebSocket {
         stream.flush()?;
         stream.set_nodelay(true).ok();
         stream.set_read_timeout(Some(std::time::Duration::from_millis(250)))?;
+        // Writes must not block forever on a peer that stopped reading
+        // (crashed tab, half-open socket): the writer thread drops the
+        // client after a timeout instead of wedging in send_frame.
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(10)))?;
         Ok(WebSocket {
             stream,
             fragment: Vec::new(),
