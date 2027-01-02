@@ -28,8 +28,9 @@ online-mode sign-in; it pulls in `rustls` for TLS).
 Works today, against a vanilla **1.20.1 (protocol 763)** server:
 
 * offline-mode login, compression, AES/CFB8 encryption handshake with RSA key exchange
-* Microsoft/Xbox online login — device-code sign-in, Xbox Live → XSTS → Minecraft
-  profile, the Mojang session join, then the encrypted login; `--online --client-id <ID>`
+* Microsoft/Xbox online login — zero-config device-code sign-in (built-in public
+  client id; `--client-id` overrides it with your own approved app), Xbox Live →
+  XSTS → Minecraft profile, the Mojang session join, then the encrypted login
 * chunk data + light + block entities, palette decoding, world storage
 * movement (walk / sprint / sneak / jump / fly), server-side position corrections
 * digging (survival break times *and* creative instant break), placing, hotbar, creative inventory
@@ -101,13 +102,11 @@ settings and gamerules.
 
 ### Microsoft online mode
 
-With no `--client-id`, `--online` fails with clear registration instructions. To use a
-Microsoft account against an `online-mode=true` server, register your own Entra ID
-(Azure AD) app and pass it:
+Zero-config: clone, build, and sign in with a real Microsoft account — no app
+registration, nothing to configure:
 
 ```bash
-cargo run --release -p menace -- --online --client-id <APP-ID> --server play.example.net:25565
-# or: MENACE_CLIENT_ID=<APP-ID> cargo run --release -p menace -- --online --server play.example.net:25565
+cargo run --release -p menace -- --online --server play.example.net:25565
 ```
 
 It signs you in with the OAuth 2.0 **device-code flow**: the CLI prints a URL and a
@@ -115,21 +114,30 @@ short code, you sign in from any browser (a consumer Microsoft account — the
 `XboxLive.signin` scope rejects work/school accounts), and the CLI polls for the result.
 No redirect URI, no client secret and no local web server are needed.
 
-App registration (about 5 minutes):
+With nothing configured, `--online` uses a **built-in public client id** —
+Prism Launcher's published Entra ID app id
+(`c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb`, see `menace_auth::DEFAULT_CLIENT_ID`).
+A client id for a public client is a public identifier, not a secret; the app
+sits in the Microsoft Accounts tenant with device-code flow enabled and is
+used against the Minecraft API in production, so it is not stuck behind the
+Mojang review that blocks newly registered apps. Two consequences: Microsoft's
+sign-in page names that registered app ("Prism Launcher" — the CLI notes this
+when the built-in id is in effect), and if the id is ever revoked the device-code
+request fails with `AADSTS700016` and menace points you at the override below.
+(The often-copied legacy launcher id `00000000402b5328` does **not** work here:
+it belongs to the retired Live SDK flow on `login.live.com` and is not found in
+the Azure AD directory — also `AADSTS700016`.)
 
-1. Open https://portal.azure.microsoft.com/ → **Microsoft Entra ID** → **App registrations**
-   → **New registration**.
-2. In **Supported account types** pick **Personal Microsoft accounts only**.
-   XboxLive.signin only works with consumer accounts — work/school accounts are rejected.
-3. In **Authentication → Advanced settings**, set **Allow public client flows: Yes**.
-   Without this, the device-code flow is refused.
-4. No redirect URI and no client secret are needed (public-client flow).
-5. Apps created **after May 2023** must request Minecraft API approval via
-   https://aka.ms/mce-reviewappid and wait for Mojang's review before the Minecraft API
-   will work.
-6. Copy the app's **Application (client) ID** and pass it as `--client-id`,
-   `MENACE_CLIENT_ID`, or put `{"client_id": "<ID>"}` in
-   `~/.config/menace/config.json`.
+To use your **own** approved Entra ID app instead, pass it as `--client-id <APP-ID>`,
+set `MENACE_CLIENT_ID=<APP-ID>`, or put `{"client_id": "<APP-ID>"}` in
+`~/.config/menace/config.json` (first match wins; the session file records which
+app issued its refresh token, so switching apps just means one fresh sign-in).
+Registering your own (about 5 minutes): create an app registration with
+**Personal Microsoft accounts only**, set **Allow public client flows: Yes** under
+Authentication → Advanced settings (no redirect URI or client secret needed), and —
+for apps created **after May 2023** — get Mojang's Minecraft API approval via
+https://aka.ms/mce-reviewappid before the Minecraft API will work. Full details in
+[`docs/auth.md`](docs/auth.md).
 
 The full sign-in chain and the exact wire format are documented in
 `docs/protocol.md`, `docs/architecture.md` and `docs/auth.md`.
