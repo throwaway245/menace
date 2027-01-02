@@ -2397,7 +2397,6 @@ function handleJson(message) {
   switch (message.t) {
     case 'hello':
       net.hello = message;
-      net.reconnectDelay = 1000;
       if (errorEl) errorEl.hidden = true;
       resetWorldForSync();
       world.minY = message.min_y;
@@ -2468,6 +2467,10 @@ function onState(message) {
   player.entityId = p.entity_id ?? null;
   player.received = true;
   net.lastState = message;
+  // The connection is demonstrably healthy once snapshots flow; only
+  // then reset the reconnect backoff (resetting on `hello` made a
+  // sync-time failure retry every second in a tight loop).
+  net.reconnectDelay = 1000;
 
   // the first time we know where we are, snap the camera
   if (view.smoothPlayer === null) {

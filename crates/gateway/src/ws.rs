@@ -50,11 +50,14 @@ impl WebSocket {
         stream.write_all(head.as_bytes())?;
         stream.flush()?;
         stream.set_nodelay(true).ok();
+        // Accepted sockets can inherit the listener's non-blocking mode
+        // (Windows); the writer thread and the read timeout below both
+        // expect a blocking socket.  Note there is deliberately no short
+        // write timeout: a browser legitimately stalls reads while it
+        // decodes/meshes a full-world sync, and timing those writes out
+        // turned slow syncs into disconnect/reconnect loops.
+        let _ = stream.set_nonblocking(false);
         stream.set_read_timeout(Some(std::time::Duration::from_millis(250)))?;
-        // Writes must not block forever on a peer that stopped reading
-        // (crashed tab, half-open socket): the writer thread drops the
-        // client after a timeout instead of wedging in send_frame.
-        stream.set_write_timeout(Some(std::time::Duration::from_secs(10)))?;
         Ok(WebSocket {
             stream,
             fragment: Vec::new(),
