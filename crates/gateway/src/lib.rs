@@ -406,15 +406,33 @@ fn spawn_client(
             .name(format!("menace-ws-{id}"))
             .spawn(move || {
                 while let Ok(message) = rx.recv() {
-                    let result = match message {
-                        Outgoing::Text(text) => write_socket.send_text(&text),
-                        Outgoing::Binary(data) => write_socket.send_binary(&data),
-                        Outgoing::Close => {
-                            let _ = write_socket.send_close(1000, "bye");
-                            break;
+                    // A full-world sync can stall here while the browser
+                    // decodes/meshes, and on some platforms a momentarily
+                    // full send buffer surfaces as WouldBlock/TimedOut
+                    // rather than a blocking write.  Retry those for a
+                    // generous window instead of killing the connection;
+                    // only a real socket error ends the writer.
+                    let mut retries = 0u32;
+                    let fatal = loop {
+                        let result = match &message {
+                            Outgoing::Text(text) => write_socket.send_text(text),
+                            Outgoing::Binary(data) => write_socket.send_binary(data),
+                            Outgoing::Close => write_socket.send_close(1000, "bye"),
+                        };
+                        match result {
+                            Ok(()) => break matches!(message, Outgoing::Close),
+                            Err(e)
+                                if (e.kind() == std::io::ErrorKind::WouldBlock
+                                    || e.kind() == std::io::ErrorKind::TimedOut)
+                                    && retries < 12_000 =>
+                            {
+                                retries += 1;
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break true,
                         }
                     };
-                    if result.is_err() {
+                    if fatal {
                         break;
                     }
                 }
